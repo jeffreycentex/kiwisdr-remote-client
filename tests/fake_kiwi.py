@@ -3,6 +3,10 @@
 Speaks just enough of the Kiwi SND protocol: HTTP upgrade, a few MSG params,
 then uncompressed big-endian int16 SND frames carrying a 1 kHz tone. Records
 every text command the client sends.
+
+A `/W/F` URL gets a waterfall instead: the MSG keys a real Kiwi sends, then,
+after the client's setup burst, W/F lines for the requested view (ADPCM when
+asked and zoom > 0, as on real servers) with a strong signal at `wf_signal_khz`.
 """
 
 import base64
@@ -94,7 +98,13 @@ class AdpcmEncoder:
 
 
 class FakeKiwi:
-    def __init__(self, sample_rate=12001.135, bandwidth_hz=30_000_000, busy=False, password=None, tlimit_password=None):
+    def __init__(self, sample_rate=12001.135, bandwidth_hz=30_000_000, busy=False, password=None,
+                 tlimit_password=None, wf_signal_khz=7074.0, wf_cal=-13, version_min=826):
+        self.wf_signal_khz = wf_signal_khz
+        self.wf_cal = wf_cal
+        self.version_min = version_min
+        self.wf_commands = []
+        self.wf_paths = []
         self.sample_rate = sample_rate
         self.bandwidth_hz = bandwidth_hz
         self.busy = busy
@@ -148,7 +158,12 @@ class FakeKiwi:
             accept = base64.b64encode(hashlib.sha1(key + GUID.encode()).digest())
             c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
                       b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
-            state = {"compress": True}
+            path = req.split(b"\r\n", 1)[0].split(b" ")[1].decode()
+            waterfall = path.endswith("/W/F")
+            state = {"compress": True, "wf": waterfall, "zoom": 0, "start": 0, "wf_comp": False,
+                     "speed": 1, "setup": False, "lock": threading.Lock()}
+            if waterfall:
+                self.wf_paths.append(path)
             threading.Thread(target=self._reader, args=(c, state), daemon=True).start()
             send = lambda s: c.sendall(_frame(b"MSG\0" + s.encode()))
             if self.password is not None or self.tlimit_password is not None:
@@ -175,7 +190,10 @@ class FakeKiwi:
                 time.sleep(0.5)
                 return
             send("bandwidth=%d" % self.bandwidth_hz)
-            send("version_maj=1 version_min=826")
+            send("version_maj=1 version_min=%d" % self.version_min)
+            if waterfall:
+                self._serve_wf(c, state, send)
+                return
             send("audio_rate=12000")
             send("sample_rate=%.3f" % self.sample_rate)
             seq = 0
@@ -203,6 +221,53 @@ class FakeKiwi:
         except (OSError, ConnectionError, IndexError):
             pass
 
+    def _serve_wf(self, c, state, send):
+        full = self.bandwidth_hz / 1000.0
+        send("rx_chan=4 wf_chans=3 wf_cal=%d zoom_max=14 zoom_cap=11 mkr=1,2,3" % self.wf_cal)
+        send("wf_setup")
+        while not self._stop.is_set() and not state["setup"]:
+            time.sleep(0.01)
+        seq = 0
+        rate = {1: 4, 2: 8, 3: 15, 4: 25}
+        while not self._stop.is_set():
+            zoom, counter = state["zoom"], state["start"]
+            start = counter * full / (1 << 24)
+            span = full / (1 << zoom)
+            freqs = start + (np.arange(1024) + 0.5) * span / 1024
+            values = np.full(1024, 255 - 13 - 110, dtype=np.int32)   # about -110 dBm
+            values[np.abs(freqs - self.wf_signal_khz) <= max(span / 1024, 0.5)] = 255 - 13 - 50
+            if state["wf_comp"] and zoom > 0:
+                padded = np.concatenate([np.full(10, values[0]), values])
+                payload, word = AdpcmEncoder().encode(padded.tolist()), zoom | 0x10000
+            else:
+                payload, word = values.astype(np.uint8).tobytes(), zoom
+            with state["lock"]:
+                c.sendall(_frame(b"W/F " + struct.pack("<III", counter, word, seq) + payload))
+            seq += 1
+            time.sleep(1.0 / rate.get(state["speed"], 4))
+
+    def _wf_command(self, cmd, state, c):
+        self.wf_commands.append(cmd)
+        full = self.bandwidth_hz / 1000.0
+        words = dict(w.split("=", 1) for w in cmd[4:].split() if "=" in w)
+        if "zoom" in words:
+            zoom = max(0, min(int(words["zoom"]), 11))
+            span = full / (1 << zoom)
+            if "cf" in words:
+                start = min(max(float(words["cf"]) - span / 2, 0.0), full - span)
+                counter = int(start / full * (1 << 24))
+            else:
+                counter = int(float(words.get("start", 0)))
+            state["zoom"], state["start"] = zoom, counter
+            with state["lock"]:
+                c.sendall(_frame(b"MSG\0" + (b"zoom=%d start=%d" % (zoom, counter))))
+        if "wf_comp" in words:
+            state["wf_comp"] = words["wf_comp"] == "1"
+        if "wf_speed" in words:
+            state["speed"] = int(words["wf_speed"])
+        if cmd.startswith("SET wf_comp="):    # last command of the setup burst
+            state["setup"] = True
+
     def _reader(self, c, state):
         try:
             while True:
@@ -212,7 +277,9 @@ class FakeKiwi:
                 if op == 0x1:
                     cmd = data.decode("ascii", "replace")
                     self.commands.append(cmd)
-                    if cmd.startswith("SET compression="):
+                    if state.get("wf"):
+                        self._wf_command(cmd, state, c)
+                    elif cmd.startswith("SET compression="):
                         state["compress"] = cmd.endswith("=1")
         except (OSError, ConnectionError):
             pass

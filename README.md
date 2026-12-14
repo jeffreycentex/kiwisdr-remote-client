@@ -21,13 +21,14 @@ or in the [KiwiSDR receiver list](http://rx.kiwisdr.com/).
 
 - **Tune:** USB, LSB, AM, AMN, AMW and FMN, with adjustable bandwidth and receiver-specific frequency limits.
 - **Listen:** play the same audio through up to two devices at once, with separate gain and clock correction for each.
+- **See the band:** a waterfall at the bottom of **Listen**: click to tune, wheel or −/+ to zoom, drag to pan.
 - **Record:** native-rate mono WAV, or AAC in M4A/MP4 when PyAV is installed.
 - **Control:** hamlib NET rigctl on `127.0.0.1:4532`, plus an HTTP/JSON API on `127.0.0.1:7373`.
 - **Filter:** use the KiwiSDR noise blanker, auto notch, and noise reduction, plus a local bandpass and manual notch.
 - **Run headless:** connect, tune and record without loading Qt.
 - **Decode digital text:** MFSK16, MFSK32, MFSK64, and Contestia 4-250 directly from the receiver audio on the Data tab.
 - **Receive FLAMP:** track missing blocks across repeated transmissions and save completed files on the FLAMP tab.
-- **Use a compact desktop:** a 680 × 600 light-mode window with Listen, Audio, DSP, Automation, Data, FLAMP and Log tabs. Smaller windows scroll, and window geometry is saved.
+- **Use a compact desktop:** a 680 × 600 window with Listen, Audio, DSP, Automation, Data, FLAMP and Log tabs. It starts in light mode; the **Theme** selector at the bottom offers System, Dark and named schemes (the same set as Icom Remote Next). Smaller windows scroll, and window geometry is saved.
 
 The GUI, API and hamlib tuning share one service command queue. Recording has a
 separate bounded writer, exclusive file creation, and WAV rotation at 1 GiB.
@@ -75,6 +76,27 @@ still named **KiwiSDR Remote**.
 5. Use **Automation** to configure rigctld, the API and session limits.
 6. Use **DSP** to enable the KiwiSDR noise blanker and set its gate time and threshold.
 7. Use **Log → Export log…** to save the latest 2,000 lines of the session log as plain text.
+8. Choose **Exit** (or File → Exit) to disconnect, save settings and close.
+
+### Waterfall
+
+Once audio is connected, the **Waterfall** box on **Listen** opens a second
+stream (`W/F`) to the same receiver, using the audio socket's URL timestamp so
+the Kiwi treats both as one user. It starts on the whole band around the tuned
+frequency (for example all of 40 m) and keeps the tuned frequency in view as you
+retune. The yellow line and shading mark the tuned frequency and passband.
+
+- **Click** to tune there, snapped to the tuning step.
+- **Wheel** zooms around the pointer; **−** / **+** zoom around the tuned frequency; **Band** returns to the band view.
+- **Drag** sideways to pan. With the waterfall focused, **+**/**−**, **Left**/**Right** and **Home** do the same.
+- **Speed** uses the Kiwi's own steps (1 Hz, Slow, Medium, Fast). **Levels** sets the colour range automatically from the noise floor, or to a fixed floor and ceiling in dBm.
+
+The waterfall follows the audio connection: it stops when audio disconnects
+and resumes after a periodic reset or reconnect, keeping your zoom. A waterfall
+error never affects audio; the waterfall retries every 10 s. Untick
+**Waterfall** to close its stream, for example on a busy public receiver. Some
+Kiwis have fewer waterfall channels than audio channels, so the waterfall can
+stay empty while audio plays.
 
 ### Digital text reception
 
@@ -298,7 +320,9 @@ tag triggers a release; normal pushes do not create releases.
 
 | Path | Purpose |
 |---|---|
-| `kiwiremote/gui.py` | Light-mode desktop, settings and queued Qt events |
+| `kiwiremote/gui.py` | Desktop window, settings and queued Qt events |
+| `kiwiremote/themes.py` | Colour themes (palette and stylesheet) shared in style with Icom Remote Next |
+| `kiwiremote/waterfall.py`, `waterfall_view.py` | Qt-free W/F stream and view model; the Qt waterfall panel |
 | `kiwiremote/service.py` | Qt-free session policy and application operations |
 | `kiwiremote/commands.py` | Bounded command queue with one owner thread |
 | `kiwiremote/radio.py` | Kiwi transport, TLS, redirects, reconnects and audio delivery |

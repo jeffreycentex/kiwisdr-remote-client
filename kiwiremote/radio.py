@@ -126,23 +126,9 @@ def _make_options(server, tune, compression):
     )
 
 
-class _KiwiAudioStream(K.KiwiSDRStream):
-    """SND stream that pulls its tune state from the controller."""
-
-    def __init__(self, options, owner, stop):
-        super().__init__()
-        self._options = options
-        self._type = "SND"
-        self._owner = owner
-        self._stop_event = stop
-        self._start_time = None
-        self._camp_wait_event = None
-        self._applied_noise_blanker = None
-        self._audio_filter = AudioFilter()
-        self._audio_notch = AudioFilter(notch=True)
-        self._noise_filters = (False, False)
-        self._wdsp_initialized = False
-        self.rx_ready = False
+class _SafeStreamMixin:
+    """Connection pieces shared by the SND and W/F streams. Needs _options and
+    _stop_event set by the subclass."""
 
     # Replaces kiwiclient's version, whose redirect loop is unbounded, can't be
     # cancelled and leaks a socket per hop.
@@ -211,6 +197,25 @@ class _KiwiAudioStream(K.KiwiSDRStream):
             raise K.KiwiDownError(
                 "Receiver's daily IP time limit exceeded; enter its time-limit exemption password")
         return super()._process_msg_param(name, value)
+
+
+class _KiwiAudioStream(_SafeStreamMixin, K.KiwiSDRStream):
+    """SND stream that pulls its tune state from the controller."""
+
+    def __init__(self, options, owner, stop):
+        super().__init__()
+        self._options = options
+        self._type = "SND"
+        self._owner = owner
+        self._stop_event = stop
+        self._start_time = None
+        self._camp_wait_event = None
+        self._applied_noise_blanker = None
+        self._audio_filter = AudioFilter()
+        self._audio_notch = AudioFilter(notch=True)
+        self._noise_filters = (False, False)
+        self._wdsp_initialized = False
+        self.rx_ready = False
 
     # Called by kiwiclient when the server sends sample_rate (start of audio).
     def _setup_rx_params(self):
@@ -319,6 +324,7 @@ class RadioController:
         self.connected_since = None    # monotonic, None while not connected
         self.reconnects = 0            # automatic reconnects since connect()
         self.gap_seconds = 0.0         # silence inserted into the current recording
+        self.ws_timestamp = None       # URL timestamp of the connected SND socket (shared by W/F)
 
     # ------------------------------------------------------------------ events
     def _emit(self, kind, payload=None):
@@ -562,6 +568,7 @@ class RadioController:
     # ------------------------------------------------------------------ stream callbacks
     def _on_rx_ready(self, stream):
         self._rate = stream._sample_rate
+        self.ws_timestamp = stream._options.ws_timestamp
         self._limits = stream.freq_limits_hz()
         with self._sink_lock:
             self._fill_recording_gap()

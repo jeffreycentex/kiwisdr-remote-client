@@ -173,3 +173,84 @@ class TestGui(unittest.TestCase):
                 window.close()
                 kiwi.stop()
                 app.processEvents()
+
+    def test_theme_exit_and_waterfall(self):
+        import time
+        from PySide6.QtCore import QPoint, QSettings, Qt
+        from PySide6.QtGui import QPalette
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication
+        from kiwiremote import gui
+        from fake_kiwi import FakeKiwi
+        app = QApplication.instance() or QApplication([])
+
+        def spin(until, timeout=8.0):
+            end = time.monotonic() + timeout
+            while time.monotonic() < end and not until():
+                app.processEvents()
+                time.sleep(0.02)
+            app.processEvents()
+            return until()
+
+        with tempfile.TemporaryDirectory() as directory:
+            settings = QSettings(os.path.join(directory, 'test.ini'), QSettings.IniFormat)
+            settings.setValue('rig_enable', False)
+            settings.setValue('rec_dir', directory)
+            settings.setValue('freq_hz', 7_074_000)
+            with (patch.object(gui, 'QSettings', return_value=settings),
+                  patch.object(gui.QStandardPaths, 'writableLocation', return_value=directory),
+                  patch.object(gui, 'list_output_devices', return_value=[])):
+                window = gui.MainWindow()
+            kiwi = FakeKiwi()
+            try:
+                window.show()
+                app.processEvents()
+                # Light by default; a named theme applies and is remembered.
+                self.assertEqual(window.theme_combo.currentData(), "light")
+                window.theme_combo.setCurrentIndex(window.theme_combo.findData("nord"))
+                self.assertEqual(settings.value("theme"), "nord")
+                self.assertLess(app.palette().color(QPalette.Window).lightness(), 128)
+                self.assertIn("#88c0d0", window.styleSheet())
+                window.theme_combo.setCurrentIndex(window.theme_combo.findData("light"))
+                self.assertGreater(app.palette().color(QPalette.Window).lightness(), 230)
+
+                # The waterfall follows the audio connection and tunes on click.
+                view = window.waterfall_view
+                self.assertTrue(view.isChecked())
+                self.assertFalse(window.waterfall.running)
+                window.service.connect('127.0.0.1:%d' % kiwi.port, wait=5)
+                self.assertTrue(spin(lambda: window.waterfall.frames >= 2), window.waterfall.status_text)
+                self.assertEqual(kiwi.wf_paths, ["/%d/W/F" % window.radio.ws_timestamp])
+                canvas = view.canvas
+                self.assertTrue(spin(lambda: canvas._image is not None))
+                axis = window.waterfall.axis
+                x = canvas.width() // 4
+                QTest.mouseClick(canvas, Qt.LeftButton, Qt.NoModifier, QPoint(x, 20))
+                app.processEvents()
+                self.assertEqual(window.radio.tune.freq_hz,
+                                 round(axis.tune_target(x / canvas.width(), 1.0) * 1000))
+                zoom = window.waterfall.viewport.zoom
+                view.zoom_in.click()
+                self.assertEqual(window.waterfall.viewport.zoom, zoom + 1)
+                view.auto_levels.setChecked(False)
+                view.floor.setValue(-130)
+                self.assertEqual(window.waterfall.levels(), (-130.0, -60.0))
+                view.setChecked(False)
+                self.assertTrue(spin(lambda: not window.waterfall.running))
+                self.assertFalse(canvas.isVisible())
+                view.setChecked(True)
+                self.assertTrue(spin(lambda: window.waterfall.running))
+                window.service.disconnect()
+                self.assertTrue(spin(lambda: not window.waterfall.running))
+                self.assertIsNone(window.waterfall.axis)
+
+                # Exit closes the window (saving settings on the way).
+                window.exit_btn.click()
+                app.processEvents()
+                self.assertFalse(window.isVisible())
+                self.assertFalse(settings.value("waterfall_auto_levels", type=bool))
+                self.assertEqual(settings.value("waterfall_floor_dbm", type=int), -130)
+            finally:
+                window.close()
+                kiwi.stop()
+                app.processEvents()

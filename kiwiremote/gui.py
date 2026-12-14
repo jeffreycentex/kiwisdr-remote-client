@@ -12,14 +12,14 @@ from collections import deque
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSettings, QStandardPaths, Qt, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QAction, QDesktopServices, QFont, QFontDatabase, QKeySequence, QColor, QPalette
+from PySide6.QtGui import QAction, QDesktopServices, QFont, QFontDatabase, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QApplication, QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
     QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QSlider, QSpinBox,
     QScrollArea, QTabWidget, QTableWidget, QTableWidgetItem, QHeaderView, QStatusBar, QVBoxLayout, QWidget)
 
-from . import __version__
+from . import __version__, themes
 from .api import DEFAULT_PORT as API_DEFAULT_PORT, ApiServer
 from .dsp import DEFAULT_AUDIO_BANDPASS, DEFAULT_AUDIO_NOTCH, HAVE_SCIPY
 from .digital import DATA_MODES
@@ -29,6 +29,8 @@ from .sinks import (HAVE_PYAV, HAVE_SOUNDDEVICE, PULSE_PREFIX, create_virtual_ca
                     default_recording_name, guess_virtual_cable, list_output_devices,
                     sounddevice_error)
 from .state import DEFAULT_NOISE_BLANKER, DEFAULT_PASSBAND, MIN_FREQ_HZ, MODES, ServerSpec
+from .waterfall import DEFAULT_SPEED, WaterfallController
+from .waterfall_view import WaterfallPanel
 
 log = logging.getLogger(__name__)
 
@@ -79,34 +81,59 @@ class _LogBuffer(logging.Handler):
         return batch
 
 
-def apply_light_theme(app):
-    """Use a consistent light palette even when the desktop uses dark mode."""
+def _system_is_dark(app):
+    hints = app.styleHints() if app is not None else None
+    if hints is not None and hasattr(hints, "colorScheme"):
+        scheme = hints.colorScheme()
+        if scheme == Qt.ColorScheme.Dark:
+            return True
+        if scheme == Qt.ColorScheme.Light:
+            return False
+    if app is not None:
+        # Our own palette replaces the system's, so remember what it was first.
+        if not hasattr(_system_is_dark, "fallback"):
+            _system_is_dark.fallback = app.palette().color(QPalette.Window).lightness() < 128
+        return _system_is_dark.fallback
+    return False
+
+
+def _set_color_scheme(app, scheme):
+    """Tell Qt which scheme the palette is for (Fusion draws checkbox frames and
+    other details per scheme). Unknown hands the choice back to the OS."""
+    hints = app.styleHints()
+    if hasattr(hints, "setColorScheme") and hints.colorScheme() != scheme:
+        hints.setColorScheme(scheme)
+
+
+def apply_theme(app, name=themes.DEFAULT):
+    """Apply a Fusion palette theme and return it. "system" (or an unknown
+    name) follows the OS light/dark appearance; a named theme fixes Qt's colour
+    scheme to match it."""
+    if name in themes.THEMES:
+        theme = themes.THEMES[name]
+        _set_color_scheme(app, Qt.ColorScheme.Dark if theme.dark else Qt.ColorScheme.Light)
+    else:
+        if hasattr(Qt, "ColorScheme"):
+            _set_color_scheme(app, Qt.ColorScheme.Unknown)
+        theme = themes.THEMES["dark" if _system_is_dark(app) else "light"]
     app.setStyle("Fusion")
-    if hasattr(app.styleHints(), "setColorScheme"):
-        app.styleHints().setColorScheme(Qt.ColorScheme.Light)
-    palette = QPalette()
-    for role, color in (
-        (QPalette.Window, "#f6f7f9"), (QPalette.WindowText, "#172334"),
-        (QPalette.Base, "#ffffff"), (QPalette.AlternateBase, "#eef2f7"),
-        (QPalette.Text, "#172334"), (QPalette.Button, "#ffffff"),
-        (QPalette.ButtonText, "#172334"), (QPalette.ToolTipBase, "#ffffff"),
-        (QPalette.ToolTipText, "#172334"), (QPalette.Highlight, "#2563eb"),
-        (QPalette.HighlightedText, "#ffffff"), (QPalette.Mid, "#cbd3df"),
-        (QPalette.Light, "#ffffff"), (QPalette.Dark, "#9ca9b9"),
-        (QPalette.PlaceholderText, "#64748b"),
-    ):
-        palette.setColor(role, QColor(color))
-    for role in (QPalette.Text, QPalette.WindowText, QPalette.ButtonText):
-        palette.setColor(QPalette.Disabled, role, QColor("#8993a2"))
-    app.setPalette(palette)
+    app.setPalette(themes.palette(theme))
+    return theme
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        apply_light_theme(QApplication.instance())
+        app = QApplication.instance()
         self.setWindowTitle("KiwiSDR Remote %s" % __version__)
         self.settings = QSettings("KiwiSDR-Remote", "KiwiSDR Remote")
+        self._theme_choice = str(self.settings.value("theme", themes.DEFAULT))
+        if self._theme_choice not in themes.CHOICES:
+            self._theme_choice = themes.DEFAULT
+        self.theme = None
+        self._apply_theme(app)
+        if hasattr(app.styleHints(), "colorSchemeChanged"):
+            app.styleHints().colorSchemeChanged.connect(lambda *_: self._apply_theme(app))
         self._preset_path = Path(QStandardPaths.writableLocation(
             QStandardPaths.AppConfigLocation)) / "quicktune.txt"
         self._preset_file = None
@@ -117,6 +144,7 @@ class MainWindow(QMainWindow):
                                    policy=self._load_policy(),
                                    compression=self.settings.value("compression", True, type=bool))
         self.radio = self.service.radio
+        self.waterfall = WaterfallController()
         self.rigctld = None
         self.api = None
         self._rec_started = None
@@ -126,17 +154,6 @@ class MainWindow(QMainWindow):
 
         self.resize(680, 600)
         self.setMinimumSize(560, 460)
-        self.setStyleSheet("""
-            QGroupBox { font-weight: 600; border: 1px solid palette(mid);
-                        border-radius: 6px; margin-top: 8px; padding: 9px 7px 5px; }
-            QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 5px; }
-            QPushButton { min-height: 22px; padding: 2px 9px; }
-            QLineEdit, QComboBox, QSpinBox { min-height: 22px; }
-            QPushButton#connectAction { background: #2563eb; color: white;
-                                       border: 0; border-radius: 5px; font-weight: 600; }
-            QPushButton#recordAction:checked { background: #b42332; color: white;
-                                              border-radius: 5px; }
-        """)
         central = QWidget()
         root = QVBoxLayout(central)
         root.setContentsMargins(10, 8, 10, 6)
@@ -166,10 +183,14 @@ class MainWindow(QMainWindow):
         ):
             page = QWidget()
             layout = QVBoxLayout(page)
+            layout.setContentsMargins(6, 6, 6, 6)
             layout.setSpacing(6)
             for builder in builders:
                 layout.addWidget(builder())
-            layout.addStretch()
+            if title == "Listen":
+                # Takes the free space; the trailing stretch only matters while it is folded.
+                layout.addWidget(self._build_waterfall(), 100)
+            layout.addStretch(1)
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QScrollArea.NoFrame)
@@ -178,9 +199,15 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_data_tab(), "Data")
         self.tabs.addTab(self._build_flamp_tab(), "FLAMP")
         self.tabs.addTab(self._build_log_tab(), "Log")
-        self.menuBar().addMenu("&File").addAction("Edit quick-tune presets…", self._edit_quick_tune)
+        root.addLayout(self._build_bottom_bar())
+        file_menu = self.menuBar().addMenu("&File")
+        file_menu.addAction("Edit quick-tune presets…", self._edit_quick_tune)
+        quit_action = file_menu.addAction("E&xit", self.close)
+        quit_action.setShortcut(QKeySequence.Quit)
+        quit_action.setMenuRole(QAction.QuitRole)
         self.setCentralWidget(central)
         self.setStatusBar(QStatusBar())
+        self.statusBar().addPermanentWidget(self.session_label)
         self.statusBar().showMessage("Ready · Select a receiver to begin")
         self._shortcuts = []
         for title, keys, callback in (
@@ -219,6 +246,46 @@ class MainWindow(QMainWindow):
         elif isinstance(widget, QComboBox):
             widget.lineEdit().selectAll()
 
+    # ================================================================== theme
+    def _build_bottom_bar(self):
+        bottom = QHBoxLayout()
+        self.theme_combo = QComboBox()
+        self.theme_combo.setAccessibleName("Theme")
+        self.theme_combo.setToolTip("Colour theme. System follows the light/dark appearance of the OS.")
+        self.theme_combo.addItem("System", "system")
+        for key, theme in themes.THEMES.items():
+            self.theme_combo.addItem(theme.label, key)
+        self.theme_combo.setCurrentIndex(max(0, self.theme_combo.findData(self._theme_choice)))
+        self.theme_combo.currentIndexChanged.connect(self._theme_changed)
+        theme_label = QLabel("Theme")
+        theme_label.setBuddy(self.theme_combo)
+        bottom.addWidget(theme_label)
+        bottom.addWidget(self.theme_combo)
+        bottom.addStretch(1)
+        self.exit_btn = QPushButton("Exit")
+        self.exit_btn.setToolTip("Disconnect and close the application")
+        self.exit_btn.clicked.connect(self.close)        # closeEvent saves settings and shuts down
+        bottom.addWidget(self.exit_btn)
+        return bottom
+
+    def _apply_theme(self, app):
+        """Apply the chosen theme; "system" follows the OS, also when it changes later."""
+        if app is None or getattr(self, "_applying_theme", False):
+            return                       # our own colour-scheme change echoing back
+        self._applying_theme = True
+        try:
+            self.theme = apply_theme(app, self._theme_choice)
+            self.setStyleSheet(themes.stylesheet(self.theme))
+            if hasattr(self, "waterfall_view"):
+                self.waterfall_view.set_theme(self.theme)
+        finally:
+            self._applying_theme = False
+
+    def _theme_changed(self, *_):
+        self._theme_choice = self.theme_combo.currentData() or themes.DEFAULT
+        self.settings.setValue("theme", self._theme_choice)
+        self._apply_theme(QApplication.instance())
+
     # ================================================================== layout
     def _build_server_box(self):
         box = QGroupBox("KiwiSDR server")
@@ -245,9 +312,9 @@ class MainWindow(QMainWindow):
                             "An https:// address turns this on by itself.")
         self.conn_label = QLabel("Enter a receiver address, then choose Connect.")
         self.conn_label.setWordWrap(True)
-        self.session_label = QLabel("")
-        self.session_label.setWordWrap(True)
-        self.session_label.setStyleSheet("color: gray")
+        self.session_label = QLabel("")                    # lives in the status bar
+        self.session_label.setObjectName("subtleText")    # colour follows the theme
+        self.session_label.setAccessibleName("Session limits")
         self.smeter = QProgressBar(minimum=-127, maximum=-13, textVisible=True)
         self.smeter.setFormat("—")
         self.smeter.setValue(-127)
@@ -266,8 +333,7 @@ class MainWindow(QMainWindow):
         g.addLayout(opts, 2, 1, 1, 2)
         g.addWidget(find_btn, 2, 3)
         g.addWidget(self.conn_label, 3, 0, 1, 4)
-        g.addWidget(self.session_label, 4, 0, 1, 4)
-        g.addWidget(self.smeter, 5, 0, 1, 4)
+        g.addWidget(self.smeter, 4, 0, 1, 4)
         g.setColumnStretch(1, 1)
         return box
 
@@ -383,6 +449,13 @@ class MainWindow(QMainWindow):
         for button in self.quick_tune_buttons[len(entries):]:
             button.hide()
         self.quick_tune_box.setVisible(bool(entries))
+
+    def _build_waterfall(self):
+        self.waterfall_view = WaterfallPanel(
+            self.waterfall, lambda: self.radio.tune,
+            lambda: (self.step.currentData() or 1000) / 1000.0)
+        self.waterfall_view.tune_requested.connect(self._freq_edited)
+        return self.waterfall_view
 
     def _build_dsp_box(self):
         box = QGroupBox("Noise Blanker")
@@ -743,7 +816,7 @@ class MainWindow(QMainWindow):
         self.volume_label = QLabel("100%")
         self.volume.valueChanged.connect(lambda v: self.volume_label.setText("%d%%" % v))
         self.audio_stats = QLabel("")
-        self.audio_stats.setStyleSheet("color: gray")
+        self.audio_stats.setObjectName("subtleText")
         g.addWidget(self.audio_enable, 0, 0)
         g.addWidget(self.device_combo, 0, 1)
         g.addWidget(refresh, 0, 2)
@@ -768,7 +841,7 @@ class MainWindow(QMainWindow):
         self.volume_label2 = QLabel("100%")
         self.volume2.valueChanged.connect(lambda v: self.volume_label2.setText("%d%%" % v))
         self.audio_stats2 = QLabel("")
-        self.audio_stats2.setStyleSheet("color: gray")
+        self.audio_stats2.setObjectName("subtleText")
         g.addWidget(self.audio_enable2, 4, 0)
         g.addWidget(self.device_combo2, 4, 1, 1, 2)
         g.addWidget(QLabel("Gain"), 5, 0)
@@ -834,7 +907,7 @@ class MainWindow(QMainWindow):
         hint = QLabel("In the client choose rig 'Hamlib NET rigctl' (model 2), "
                       "address 127.0.0.1:<port>.")
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: gray")
+        hint.setObjectName("subtleText")
         g.addWidget(self.rig_enable, 0, 0)
         g.addWidget(QLabel("Address"), 0, 1)
         g.addWidget(self.rig_addr, 0, 2)
@@ -983,6 +1056,11 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(geo)
         if s.value("layout_version", 0, type=int) < 2:
             self.resize(680, 600)
+        self.waterfall_view.load(s.value("waterfall_enabled", True, type=bool),
+                                 s.value("waterfall_speed", DEFAULT_SPEED, type=int),
+                                 s.value("waterfall_auto_levels", True, type=bool),
+                                 s.value("waterfall_floor_dbm", -120, type=int),
+                                 s.value("waterfall_ceiling_dbm", -60, type=int))
         if s.value("audio_enable", False, type=bool) and self.device_combo.currentData():
             self.audio_enable.setChecked(True)
 
@@ -1040,6 +1118,12 @@ class MainWindow(QMainWindow):
         s.setValue("api_enable", self.api_enable.isChecked())
         s.setValue("api_port", self.api_port.value())
         s.setValue("api_token", self.api_token.text())
+        s.setValue("waterfall_enabled", self.waterfall_view.isChecked())
+        s.setValue("waterfall_speed", self.waterfall_view.speed.currentData())
+        s.setValue("waterfall_auto_levels", self.waterfall_view.auto_levels.isChecked())
+        s.setValue("waterfall_floor_dbm", self.waterfall_view.floor.value())
+        s.setValue("waterfall_ceiling_dbm", self.waterfall_view.ceiling.value())
+        s.setValue("theme", self._theme_choice)
         s.setValue("geometry", self.saveGeometry())
         s.setValue("layout_version", 2)
 
@@ -1307,6 +1391,7 @@ class MainWindow(QMainWindow):
         elif kind == "tune":
             st, source = payload
             self._show_tune(st)
+            self.waterfall.follow_tuning(st.freq_hz / 1000.0)
             if source == "rigctl":
                 self.statusBar().showMessage("rigctl: %.3f kHz %s %d Hz"
                                              % (st.freq_hz / 1e3, st.mode, st.passband), 3000)
@@ -1314,7 +1399,9 @@ class MainWindow(QMainWindow):
             text, level = payload
             self.statusBar().showMessage(text)
             self.conn_label.setText(text)
-            self.conn_label.setStyleSheet("color: #c0392b" if level == "error" else "")
+            self.conn_label.setObjectName("errorText" if level == "error" else "")
+            self.conn_label.style().unpolish(self.conn_label)
+            self.conn_label.style().polish(self.conn_label)
         elif kind == "recording":
             self._set_rec_button(payload["active"])
             if payload["active"]:
@@ -1340,7 +1427,17 @@ class MainWindow(QMainWindow):
             info = self.service.session_info() or {}
             idle = state in ("idle", "failed") and "reset_in_progress_s" not in info
             self.connect_btn.setText("Connect" if idle else "Disconnect")
+            if idle:
+                # User disconnect, session limit or failure: the next connection,
+                # even to the same Kiwi, starts again from the band view.
+                self.waterfall.detach(keep_view=False)
         elif kind == "connected":
+            if payload and self.radio.server is not None:
+                # Same URL timestamp as the audio socket, as the Kiwi's own client does.
+                self.waterfall.attach(self.radio.server, self.radio.ws_timestamp,
+                                      self.radio.tune.freq_hz / 1000.0)
+            elif not payload:
+                self.waterfall.detach(keep_view=True)      # reset or reconnect: keep the view
             if not payload:
                 self.smeter.setValue(-127)
                 self.smeter.setFormat("—")
@@ -1416,6 +1513,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, ev):
         self._save_settings()
+        self.waterfall.shutdown()
         if self.api is not None:
             self.api.stop()
         if self.rigctld is not None:

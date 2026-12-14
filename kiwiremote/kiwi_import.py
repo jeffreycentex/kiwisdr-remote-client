@@ -43,6 +43,7 @@ def ensure_kiwiclient():
 ensure_kiwiclient()
 
 from kiwi.client import (  # noqa: E402
+    ImaAdpcmDecoder,
     KiwiSDRStream,
     KiwiError,
     KiwiTooBusyError,
