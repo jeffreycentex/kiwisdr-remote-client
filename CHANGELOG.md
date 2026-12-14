@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0 — 2026-12-13
+
+2.0 brings the digital-mode receive work (the 0.1–0.3 previews below) together
+with the 1.x desktop app, and adds a waterfall.
+
+- Added a waterfall at the bottom of the Listen tab: click to tune, wheel or −/+ to zoom, drag to pan, with speed and level controls. It shares the audio connection's identity on the Kiwi and keeps the tuned frequency in view.
+- Linked the waterfall to the Data tab: Shift+click puts a signal on the decoder's sweetspot, and a green band marks where the decoder is listening.
+- Narrow signals such as FT8 and CW stay visible when the Kiwi sends more points than the window is wide.
+- The waterfall pauses (the Kiwi stops sending lines) when switched off, on another tab or minimised, without closing its connection, because a Kiwi drops the audio connection along with its waterfall.
+- Added colour themes matching Icom Remote Next. The app now follows the system's light or dark appearance by default; Light, Dark and named schemes are in the Theme selector.
+- Added an Exit button and File → Exit.
+- The default window is 680 × 680. Quick Tune moved into the Tuning box and the S-meter beside the connection status, so Listen fits a row of Quick Tune buttons and the waterfall without scrolling. Session limits moved to the status bar. Saved window sizes reset once to the new default.
+- Hardened input validation, recording shutdown on errors, periodic-reset retries, audio-device queries and IPv6 API hosts.
+
 ## 0.3 — 2026-11-15
 
 - Added simultaneous playback to two audio devices, such as speakers and BlackHole 2ch, with independent gain controls and saved device selections.
@@ -10,7 +24,7 @@
 - Fixed password encoding and sent the entered password for both receiver access and daily IP time-limit exemption.
 - Stopped rejected time-limit connections with a clear error before sending receiver setup commands.
 
-## 0.1 — digitalmodes branch
+## 0.1 — digital modes preview
 
 - Added embedded MFSK16, MFSK32, MFSK64, and Contestia 4-250 decoding on the Data tab.
 - Added live decoder squelch, a quality meter, and RSID Auto mode for the four supported modes.

@@ -170,6 +170,29 @@ class TestStream(unittest.TestCase):
         self.wf.set_enabled(True)
         self.assertTrue(wait_for(lambda: self.wf.frames >= 1))
 
+    def test_hidden_or_off_pauses_without_closing(self):
+        # Closing W/F would make a real Kiwi drop the audio sharing its timestamp.
+        self.wf.attach(ServerSpec("127.0.0.1", self.kiwi.port), tuned_khz=7074)
+        self.assertTrue(wait_for(lambda: self.wf.frames >= 1))
+        for pause, resume in ((lambda: self.wf.set_visible(False), lambda: self.wf.set_visible(True)),
+                              (lambda: self.wf.set_enabled(False), lambda: self.wf.set_enabled(True))):
+            pause()
+            self.assertTrue(wait_for(lambda: "SET wf_speed=0" in self.kiwi.wf_commands))
+            self.assertTrue(self.wf.paused)
+            time.sleep(0.3)
+            frames = self.wf.frames
+            time.sleep(0.3)
+            self.assertEqual(self.wf.frames, frames)
+            self.wf.set_speed(4)                     # remembered, not sent while paused
+            speeds = lambda: [c for c in self.kiwi.wf_commands if c.startswith("SET wf_speed")]
+            time.sleep(0.2)
+            self.assertEqual(speeds()[-1], "SET wf_speed=0")
+            resume()
+            self.assertTrue(wait_for(lambda: speeds()[-1] == "SET wf_speed=4"))
+            self.assertTrue(wait_for(lambda: self.wf.frames > frames))
+            self.kiwi.wf_commands.clear()
+        self.assertEqual(len(self.kiwi.wf_paths), 1)
+
     def test_retries_after_the_link_drops(self):
         with patch.object(W, "RETRY_DELAY_S", 0.2):
             self.wf.attach(ServerSpec("127.0.0.1", self.kiwi.port), tuned_khz=7074)

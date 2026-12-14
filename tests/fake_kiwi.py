@@ -230,6 +230,9 @@ class FakeKiwi:
         seq = 0
         rate = {1: 4, 2: 8, 3: 15, 4: 25}
         while not self._stop.is_set():
+            if state["speed"] == 0:                # the Kiwi's "off": socket open, no lines
+                time.sleep(0.02)
+                continue
             zoom, counter = state["zoom"], state["start"]
             start = counter * full / (1 << 24)
             span = full / (1 << zoom)

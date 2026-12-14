@@ -59,7 +59,7 @@ THEMES = {
 # Selector order: System first, then the plain pair, then named schemes.
 CHOICES = ("system",) + tuple(THEMES)
 # The desktop app starts in light mode until the user picks something else.
-DEFAULT = "light"
+DEFAULT = "system"
 
 
 def _rgba(hex_color, alpha):

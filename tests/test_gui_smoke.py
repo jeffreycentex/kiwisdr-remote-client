@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
+
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 
@@ -92,7 +94,7 @@ class TestGui(unittest.TestCase):
                 window._on_event("flamp_transfers", [transfer.info()])
                 self.assertTrue(window.flamp_save.isEnabled())
                 self.assertLessEqual(window.width(), 680)
-                self.assertLessEqual(window.height(), 600)
+                self.assertLessEqual(window.height(), 680)
                 self.assertGreater(app.palette().color(QPalette.Window).lightness(), 230)
                 window.tabs.setCurrentIndex(1)
                 app.processEvents()
@@ -205,8 +207,12 @@ class TestGui(unittest.TestCase):
             try:
                 window.show()
                 app.processEvents()
-                # Light by default; a named theme applies and is remembered.
-                self.assertEqual(window.theme_combo.currentData(), "light")
+                # System by default; a named theme applies and is remembered.
+                self.assertEqual(window.theme_combo.currentData(), "system")
+                self.assertEqual(window.size().toTuple(), gui.DEFAULT_WINDOW_SIZE)
+                listen = window.tabs.widget(0)
+                self.assertFalse(listen.verticalScrollBar().isVisible())    # fits, waterfall included
+                self.assertGreaterEqual(window.waterfall_view.canvas.height(), 120)
                 window.theme_combo.setCurrentIndex(window.theme_combo.findData("nord"))
                 self.assertEqual(settings.value("theme"), "nord")
                 self.assertLess(app.palette().color(QPalette.Window).lightness(), 128)
@@ -229,6 +235,16 @@ class TestGui(unittest.TestCase):
                 app.processEvents()
                 self.assertEqual(window.radio.tune.freq_hz,
                                  round(axis.tune_target(x / canvas.width(), 1.0) * 1000))
+                # Shift+click puts the signal on the Data sweetspot (USB: dial + sweetspot).
+                window.data_sweetspot.setValue(1500)
+                dial = window.radio.tune.freq_hz
+                x2 = canvas.width() // 2
+                signal = window.waterfall.axis.khz_at(x2 / canvas.width())
+                QTest.mouseClick(canvas, Qt.LeftButton, Qt.ShiftModifier, QPoint(x2, 20))
+                app.processEvents()
+                self.assertEqual(window.radio.tune.mode, "USB")
+                self.assertAlmostEqual(window.radio.tune.freq_hz + 1500, signal * 1000, delta=1)
+                self.assertNotEqual(window.radio.tune.freq_hz, dial)
                 zoom = window.waterfall.viewport.zoom
                 view.zoom_in.click()
                 self.assertEqual(window.waterfall.viewport.zoom, zoom + 1)
@@ -236,10 +252,29 @@ class TestGui(unittest.TestCase):
                 view.floor.setValue(-130)
                 self.assertEqual(window.waterfall.levels(), (-130.0, -60.0))
                 view.setChecked(False)
-                self.assertTrue(spin(lambda: not window.waterfall.running))
+                self.assertTrue(spin(lambda: window.waterfall.paused))
                 self.assertFalse(canvas.isVisible())
                 view.setChecked(True)
-                self.assertTrue(spin(lambda: window.waterfall.running))
+                self.assertTrue(spin(lambda: not window.waterfall.paused))
+                # Off screen: paused after the grace period, back when shown.
+                from kiwiremote import waterfall_view
+                window.tabs.setCurrentIndex(1)
+                app.processEvents()
+                self.assertFalse(window.waterfall.paused)   # still in the grace period
+                view._hidden_timer.setInterval(50)
+                view._hidden_timer.start()
+                self.assertTrue(spin(lambda: window.waterfall.paused))
+                window.tabs.setCurrentIndex(0)
+                self.assertTrue(spin(lambda: not window.waterfall.paused))
+                self.assertEqual(len(kiwi.wf_paths), 1)            # paused, never reopened
+                # Shrinking keeps each group's strongest bin.
+                lines = np.zeros((2, 1024), np.uint8)
+                lines[:, 513] = 200
+                reduced = waterfall_view.peak_columns(lines, 300)
+                self.assertEqual(reduced.shape, (2, 300))
+                self.assertEqual(int(reduced[0, 513 * 300 // 1024]), 200)
+                self.assertEqual(int(reduced.max(axis=1).sum()), 400)
+                self.assertIs(waterfall_view.peak_columns(lines, 2000), lines)
                 window.service.disconnect()
                 self.assertTrue(spin(lambda: not window.waterfall.running))
                 self.assertIsNone(window.waterfall.axis)

@@ -81,6 +81,12 @@ class _LogBuffer(logging.Handler):
         return batch
 
 
+# 2.0: taller, so the Listen waterfall has room under a row of Quick Tune buttons
+# and still fits a 768-pixel-high screen.
+DEFAULT_WINDOW_SIZE = (680, 680)
+LAYOUT_VERSION = 3
+
+
 def _system_is_dark(app):
     hints = app.styleHints() if app is not None else None
     if hints is not None and hasattr(hints, "colorScheme"):
@@ -152,7 +158,7 @@ class MainWindow(QMainWindow):
         self._data_active = False
         self._flamp_transfers = []
 
-        self.resize(680, 600)
+        self.resize(*DEFAULT_WINDOW_SIZE)
         self.setMinimumSize(560, 460)
         central = QWidget()
         root = QVBoxLayout(central)
@@ -175,7 +181,7 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         root.addWidget(self.tabs, 1)
         for title, builders in (
-            ("Listen", (self._build_server_box, self._build_tune_box, self._build_quick_tune)),
+            ("Listen", (self._build_server_box, self._build_tune_box)),
             ("Audio", (self._build_audio_box, self._build_record_box)),
             ("DSP", (self._build_dsp_box, self._build_audio_bandpass,
                      self._build_manual_notch, self._build_receiver_filters)),
@@ -332,8 +338,12 @@ class MainWindow(QMainWindow):
         opts.addStretch(1)
         g.addLayout(opts, 2, 1, 1, 2)
         g.addWidget(find_btn, 2, 3)
-        g.addWidget(self.conn_label, 3, 0, 1, 4)
-        g.addWidget(self.smeter, 4, 0, 1, 4)
+        # Status and S-meter share a row, to leave height for the waterfall.
+        status = QHBoxLayout()
+        status.addWidget(self.conn_label, 3)
+        self.smeter.setMinimumWidth(200)
+        status.addWidget(self.smeter, 2)
+        g.addLayout(status, 3, 0, 1, 4)
         g.setColumnStretch(1, 1)
         return box
 
@@ -380,11 +390,15 @@ class MainWindow(QMainWindow):
         row.addWidget(self.passband)
         row.addStretch(1)
         v.addLayout(row)
+        v.addWidget(self._build_quick_tune())
         return box
 
     def _build_quick_tune(self):
-        self.quick_tune_box = QGroupBox("Quick Tune")
+        # A row of the Tuning box rather than a box of its own, to save height.
+        self.quick_tune_box = QWidget()
+        self.quick_tune_box.setAccessibleName("Quick Tune")
         layout = QGridLayout(self.quick_tune_box)
+        layout.setContentsMargins(0, 0, 0, 0)
         self.quick_tune_buttons = []
         for index in range(MAX_PRESETS):
             button = QPushButton()
@@ -453,7 +467,9 @@ class MainWindow(QMainWindow):
     def _build_waterfall(self):
         self.waterfall_view = WaterfallPanel(
             self.waterfall, lambda: self.radio.tune,
-            lambda: (self.step.currentData() or 1000) / 1000.0)
+            lambda: (self.step.currentData() or 1000) / 1000.0,
+            lambda: (self.data_sweetspot.value(), DATA_MODES[self.data_mode.currentText()],
+                     self._data_active))
         self.waterfall_view.tune_requested.connect(self._freq_edited)
         return self.waterfall_view
 
@@ -596,8 +612,8 @@ class MainWindow(QMainWindow):
         squelch_row.addWidget(self.data_gate)
         layout.addLayout(squelch_row)
         hint = QLabel("Tune the receiver on Listen, normally in USB. Sweetspot is the signal's "
-                      "center in audio Hz. For decoding, turn off Auto Notch and Noise Reduction "
-                      "on DSP.")
+                      "center in audio Hz; Shift+click a signal on the Listen waterfall to put it "
+                      "there. For decoding, turn off Auto Notch and Noise Reduction on DSP.")
         hint.setWordWrap(True)
         layout.addWidget(hint)
         self.data_status = QLabel("Decoding stopped")
@@ -1054,8 +1070,8 @@ class MainWindow(QMainWindow):
         geo = s.value("geometry")
         if geo is not None:
             self.restoreGeometry(geo)
-        if s.value("layout_version", 0, type=int) < 2:
-            self.resize(680, 600)
+        if s.value("layout_version", 0, type=int) < LAYOUT_VERSION:   # new layout: new default size
+            self.resize(*DEFAULT_WINDOW_SIZE)
         self.waterfall_view.load(s.value("waterfall_enabled", True, type=bool),
                                  s.value("waterfall_speed", DEFAULT_SPEED, type=int),
                                  s.value("waterfall_auto_levels", True, type=bool),
@@ -1125,7 +1141,7 @@ class MainWindow(QMainWindow):
         s.setValue("waterfall_ceiling_dbm", self.waterfall_view.ceiling.value())
         s.setValue("theme", self._theme_choice)
         s.setValue("geometry", self.saveGeometry())
-        s.setValue("layout_version", 2)
+        s.setValue("layout_version", LAYOUT_VERSION)
 
     # ================================================================== server
     def _connect_clicked(self, *_):

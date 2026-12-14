@@ -3,6 +3,8 @@
 waterfall.py; this module only draws and turns input into requests.
 
 - Click: tune there (snapped to the tuning step).
+- Shift+click (USB/LSB): retune so that signal sits on the Data decoder's
+  sweetspot. While decoding, a green band marks where the decoder listens.
 - Wheel, or − / +: zoom out / in (the wheel keeps the frequency under the
   pointer in place; the buttons keep the tuned frequency in place).
 - Drag sideways: pan. Band: back to the whole band around the tuned frequency.
@@ -13,6 +15,8 @@ and clicks line up even while a zoom or pan is still on its way to the Kiwi.
 """
 
 import math
+
+import numpy as np
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPalette, QPen
@@ -26,6 +30,7 @@ from .waterfall import SPEEDS
 SCALE_HEIGHT = 18
 REFRESH_MS = 66              # at most ~15 repaints per second
 CLICK_SLOP_PX = 4
+HIDDEN_PAUSE_MS = 5000       # off screen this long: pause the W/F stream
 
 
 def khz_text(khz):
@@ -50,13 +55,26 @@ def _tick_step(span_khz, width_px, min_px=70):
     return base * 10
 
 
+def peak_columns(lines, width):
+    """Shrink each line to at most `width` columns, keeping the strongest bin of
+    each group: smooth scaling would average narrow signals (FT8, CW) away.
+    Values are brightness codes, larger = stronger."""
+    bins = lines.shape[1]
+    if bins <= width:
+        return lines
+    edges = (np.arange(width) * bins) // width
+    return np.ascontiguousarray(np.maximum.reduceat(lines, edges, axis=1))
+
+
 class WaterfallCanvas(QWidget):
     tune_requested = Signal(float)          # kHz
 
-    def __init__(self, controller, tune_state, step_khz, parent=None):
-        """`tune_state()` -> the current TuneState; `step_khz()` -> tuning step."""
+    def __init__(self, controller, tune_state, step_khz, data_target=None, parent=None):
+        """`tune_state()` -> the current TuneState; `step_khz()` -> tuning step;
+        `data_target()` -> (sweetspot Hz, signal width Hz, decoding) or None."""
         super().__init__(parent)
         self.controller = controller
+        self._data_target = data_target or (lambda: None)
         self._tune_state = tune_state
         self._step_khz = step_khz
         self._generation = None
@@ -68,19 +86,22 @@ class WaterfallCanvas(QWidget):
         self._hover_x = None
         self._wheel = 0
         self.connected_hint = "Connect to see the waterfall"
-        self.setMinimumHeight(72)
+        self.setMinimumHeight(60)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setCursor(Qt.CrossCursor)
         self.setAccessibleName("Waterfall")
-        self.setAccessibleDescription("Click to tune, wheel or plus and minus to zoom, "
+        self.setAccessibleDescription("Click to tune, Shift+click to put a signal on the Data "
+                                      "sweetspot, wheel or plus and minus to zoom, "
                                       "drag or arrow keys to pan, Home for the band view")
+        self.setToolTip("Click: tune · Shift+click: put the signal on the Data sweetspot\n"
+                        "Wheel or −/+: zoom · Drag: pan · Home: band view")
         self._timer = QTimer(self, interval=REFRESH_MS, timeout=self._poll)
         self._timer.start()
 
     def sizeHint(self):
-        return QSize(640, 72)          # grows into free space; a taller hint would force scrolling
+        return QSize(640, 60)          # grows into free space; a taller hint would force scrolling
 
     # ------------------------------------------------------------------ data
     def _poll(self):
@@ -93,6 +114,7 @@ class WaterfallCanvas(QWidget):
             if lines is None:
                 self._image, self._lines = None, None
             else:
+                lines = peak_columns(lines, max(1, self.width()))
                 self._lines = lines
                 h, w = lines.shape
                 image = QImage(lines.data, w, h, w, QImage.Format_Indexed8)
@@ -102,6 +124,10 @@ class WaterfallCanvas(QWidget):
             self.update()
             self.setAccessibleDescription(
                 "%s to %s" % (khz_text(axis.start_khz), khz_text(axis.end_khz)) if axis else "No data")
+
+    def resizeEvent(self, ev):
+        self._generation = None         # re-reduce the columns for the new width
+        super().resizeEvent(ev)
 
     def plot_rect(self):
         return QRectF(0, 0, self.width(), max(1, self.height() - SCALE_HEIGHT))
@@ -121,6 +147,7 @@ class WaterfallCanvas(QWidget):
         axis = self._axis
         if axis is not None:
             self._paint_passband(p, plot, axis)
+            self._paint_data_target(p, plot, axis)
         self._paint_scale(p, plot, axis)
         text = self._status_text()
         if text:
@@ -156,6 +183,32 @@ class WaterfallCanvas(QWidget):
         p.fillRect(QRectF(x0, plot.top(), max(x1 - x0, 2.0), plot.height()), QColor(255, 220, 0, 50))
         p.setPen(QPen(QColor(255, 220, 0, 230), 1.5))
         p.drawLine(QPointF(xc, plot.top()), QPointF(xc, plot.bottom()))
+
+    def _sweetspot_khz(self):
+        """RF frequency the Data decoder listens on, or None outside USB/LSB."""
+        target = self._data_target()
+        st = self._tune_state()
+        if target is None or st.mode not in ("USB", "LSB"):
+            return None
+        sign = 1 if st.mode == "USB" else -1
+        return (st.freq_hz + sign * target[0]) / 1000.0
+
+    def _paint_data_target(self, p, plot, axis):
+        target = self._data_target()
+        khz = self._sweetspot_khz()
+        if khz is None or not target[2]:              # marked only while decoding
+            return
+        w = plot.width()
+        half = max(target[1], 1) / 2000.0
+        x0 = axis.fraction(khz - half) * w + self._drag_dx
+        x1 = axis.fraction(khz + half) * w + self._drag_dx
+        if x1 < -2 or x0 > w + 2:
+            return
+        p.fillRect(QRectF(x0, plot.top(), max(x1 - x0, 2.0), plot.height()), QColor(0, 230, 120, 60))
+        pen = QPen(QColor(0, 230, 120, 230), 1.2, Qt.DashLine)
+        p.setPen(pen)
+        for x in (x0, x1):
+            p.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
 
     def _paint_scale(self, p, plot, axis):
         pal = self.palette()
@@ -206,7 +259,14 @@ class WaterfallCanvas(QWidget):
         if dx and self.width() > 0:
             self.controller.pan(-dx / self.width())       # dragging right shows lower frequencies
         elif self._axis is not None and self.width() > 0:
-            khz = self._axis.tune_target(ev.position().x() / self.width(), self._step_khz())
+            fraction = ev.position().x() / self.width()
+            spot = self._sweetspot_khz() if ev.modifiers() & Qt.ShiftModifier else None
+            if spot is not None:
+                # Keep the dial-to-sweetspot offset; move the clicked signal onto it.
+                signal = self._axis.khz_at(fraction)
+                khz = round((self._tune_state().freq_hz / 1000.0 + signal - spot) * 1000) / 1000.0
+            else:
+                khz = self._axis.tune_target(fraction, self._step_khz())
             self.tune_requested.emit(khz)
         self.update()
 
@@ -247,7 +307,7 @@ class WaterfallPanel(QGroupBox):
     """The waterfall box. Its header checkbox closes the W/F stream and folds
     the box to one line; the controls share that line to save height."""
 
-    def __init__(self, controller, tune_state, step_khz, parent=None):
+    def __init__(self, controller, tune_state, step_khz, data_target=None, parent=None):
         super().__init__(parent)
         self.controller = controller
         self.setObjectName("waterfallBox")
@@ -286,12 +346,15 @@ class WaterfallPanel(QGroupBox):
         row.addWidget(self.speed)
         row.addWidget(self._build_levels())
 
-        self.canvas = WaterfallCanvas(controller, tune_state, step_khz)
+        self.canvas = WaterfallCanvas(controller, tune_state, step_khz, data_target)
         self.tune_requested = self.canvas.tune_requested
         outer.addWidget(self.canvas, 1)
         self.toggle.toggled.connect(self._shown_changed)
         self._ui_timer = QTimer(self, interval=250, timeout=self._refresh_controls)
         self._ui_timer.start()
+        self._hidden_timer = QTimer(self, singleShot=True, interval=HIDDEN_PAUSE_MS,
+                                    timeout=lambda: controller.set_visible(False))
+
 
     def _build_levels(self):
         """A "Levels" drop-down: automatic colour range, or a floor and ceiling."""
@@ -376,6 +439,7 @@ class WaterfallPanel(QGroupBox):
 
     def _refresh_controls(self):
         c = self.controller
+        self._track_on_screen()
         axis = c.axis
         self.span_label.setText("%s · zoom %d" % (span_text(axis.span_khz), c.viewport.zoom)
                                 if axis is not None else "")
@@ -383,6 +447,20 @@ class WaterfallPanel(QGroupBox):
         self.zoom_in.setEnabled(live and c.can_zoom_in)
         self.zoom_out.setEnabled(live and c.can_zoom_out)
         self.band_btn.setEnabled(live)
+
+    # Another tab or a minimised window hides the panel: pause the stream after a
+    # grace period, so a quick look elsewhere doesn't cost a reconnect. Polled,
+    # because restoring a minimised window doesn't reliably send show events.
+    def _track_on_screen(self):
+        window = self.window()
+        on_screen = self.isVisible() and not window.isMinimized()
+        if on_screen:
+            self._hidden_timer.stop()
+            if not self.controller.visible:
+                self.controller.set_visible(True)
+                self.canvas._generation = None
+        elif self.controller.visible and not self._hidden_timer.isActive():
+            self._hidden_timer.start()
 
     def set_theme(self, _theme):
         self.canvas.update()

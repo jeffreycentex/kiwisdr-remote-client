@@ -21,14 +21,14 @@ or in the [KiwiSDR receiver list](http://rx.kiwisdr.com/).
 
 - **Tune:** USB, LSB, AM, AMN, AMW and FMN, with adjustable bandwidth and receiver-specific frequency limits.
 - **Listen:** play the same audio through up to two devices at once, with separate gain and clock correction for each.
-- **See the band:** a waterfall at the bottom of **Listen**: click to tune, wheel or −/+ to zoom, drag to pan.
+- **See the band:** a waterfall at the bottom of **Listen**: click to tune, wheel or −/+ to zoom, drag to pan, and Shift+click to put a signal on the Data decoder's sweetspot.
 - **Record:** native-rate mono WAV, or AAC in M4A/MP4 when PyAV is installed.
 - **Control:** hamlib NET rigctl on `127.0.0.1:4532`, plus an HTTP/JSON API on `127.0.0.1:7373`.
 - **Filter:** use the KiwiSDR noise blanker, auto notch, and noise reduction, plus a local bandpass and manual notch.
 - **Run headless:** connect, tune and record without loading Qt.
 - **Decode digital text:** MFSK16, MFSK32, MFSK64, and Contestia 4-250 directly from the receiver audio on the Data tab.
 - **Receive FLAMP:** track missing blocks across repeated transmissions and save completed files on the FLAMP tab.
-- **Use a compact desktop:** a 680 × 600 window with Listen, Audio, DSP, Automation, Data, FLAMP and Log tabs. It starts in light mode; the **Theme** selector at the bottom offers System, Dark and named schemes (the same set as Icom Remote Next). Smaller windows scroll, and window geometry is saved.
+- **Use a compact desktop:** a 680 × 680 window with Listen, Audio, DSP, Automation, Data, FLAMP and Log tabs. It follows the system's light or dark appearance; the **Theme** selector at the bottom offers Light, Dark and named schemes (the same set as Icom Remote Next). Smaller windows scroll, and window geometry is saved.
 
 The GUI, API and hamlib tuning share one service command queue. Recording has a
 separate bounded writer, exclusive file creation, and WAV rotation at 1 GiB.
@@ -87,16 +87,24 @@ frequency (for example all of 40 m) and keeps the tuned frequency in view as you
 retune. The yellow line and shading mark the tuned frequency and passband.
 
 - **Click** to tune there, snapped to the tuning step.
+- **Shift+click** (USB or LSB) retunes so that signal lands on the **Data** tab's sweetspot, ready to decode. While decoding, a green band marks the frequencies the decoder is listening to.
 - **Wheel** zooms around the pointer; **−** / **+** zoom around the tuned frequency; **Band** returns to the band view.
 - **Drag** sideways to pan. With the waterfall focused, **+**/**−**, **Left**/**Right** and **Home** do the same.
-- **Speed** uses the Kiwi's own steps (1 Hz, Slow, Medium, Fast). **Levels** sets the colour range automatically from the noise floor, or to a fixed floor and ceiling in dBm.
+- **Speed** uses the Kiwi's own steps: 1 Hz, Slow, Medium and Fast (about 1, 5, 13 and 23 lines a second). **Levels** sets the colour range automatically from the noise floor, or to a fixed floor and ceiling in dBm.
 
 The waterfall follows the audio connection: it stops when audio disconnects
-and resumes after a periodic reset or reconnect, keeping your zoom. A waterfall
-error never affects audio; the waterfall retries every 10 s. Untick
-**Waterfall** to close its stream, for example on a busy public receiver. Some
-Kiwis have fewer waterfall channels than audio channels, so the waterfall can
-stay empty while audio plays.
+and resumes after a periodic reset or reconnect, keeping your zoom. If its
+stream fails it retries every 10 s. It pauses (the Kiwi stops sending lines,
+but the connection stays open) when you untick **Waterfall**, after 5 s on
+another tab, or with the window minimised, and resumes when **Listen** is shown
+again. It is never closed while audio plays, because a Kiwi drops the audio
+connection along with its waterfall. On a busy public receiver, untick
+**Waterfall** before connecting and no waterfall stream is opened. Some Kiwis
+have fewer waterfall channels than audio channels, so the waterfall can stay
+empty while audio plays.
+
+When the Kiwi sends more points than the window is wide, each pixel shows the
+strongest point it covers, so narrow signals such as FT8 and CW stay visible.
 
 ### Digital text reception
 
@@ -189,8 +197,9 @@ configuration folder. On macOS, the path is
 WWV, 10000
 ```
 
-The app shows up to 15 buttons on **Listen**, with labels limited to 10
-characters. A button changes only the frequency. Lines beginning with `#`
+The app shows up to 15 buttons, five to a row, under the tuning controls on
+**Listen**, with labels limited to 10 characters. One row fits the default
+window together with the waterfall; more rows need a taller window or scrolling. A button changes only the frequency. Lines beginning with `#`
 are ignored. Save the file to update the buttons while the app is running,
 or delete it to hide them.
 
@@ -211,7 +220,7 @@ Screenshots show the current desktop app with example receiver and transfer data
 
 ### Listen
 
-![Listen tab showing receiver connection, tuning modes, and Quick Tune presets](docs/images/main-window.png)
+![Listen tab showing receiver connection, tuning, Quick Tune presets, and the waterfall over the 40 m FT8 sub-band](docs/images/main-window.png)
 
 ### Audio
 

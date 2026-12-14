@@ -351,6 +351,7 @@ class WaterfallController:
         self._clock = clock
         self._history_lines = history_lines
         self.enabled = True
+        self.visible = True         # False while the panel is off screen: the stream pauses
         self.speed = DEFAULT_SPEED
         self.auto_levels = True
         self.floor_dbm = -120.0
@@ -374,6 +375,7 @@ class WaterfallController:
         self._stream = None
         self._view_dirty = False
         self._speed_dirty = False
+        self._sent_speed = None
         self._last_view_sent = 0.0
 
     # ------------------------------------------------------------------ audio lifecycle
@@ -414,8 +416,21 @@ class WaterfallController:
 
     @property
     def running(self):
+        """The W/F socket is open (it may be paused)."""
         t = self._thread
         return t is not None and t.is_alive()
+
+    @property
+    def active(self):
+        """Lines are wanted: switched on and on screen."""
+        return self.enabled and self.visible
+
+    @property
+    def paused(self):
+        return self.running and not self.active
+
+    def _wire_speed(self):
+        return self.speed if self.active else 0        # 0: the Kiwi sends no lines
 
     # ------------------------------------------------------------------ settings
     def set_enabled(self, enabled):
@@ -423,12 +438,19 @@ class WaterfallController:
             self.enabled = bool(enabled)
         self._reconcile()
 
+    def set_visible(self, visible):
+        """Pause the stream while nobody can see it (another tab, minimised).
+        Unlike set_enabled this is not a user setting."""
+        with self._lock:
+            self.visible = bool(visible)
+        self._reconcile()
+
     def set_speed(self, speed):
         with self._lock:
             speed = max(1, min(int(speed), 4))
             if speed != self.speed:
                 self.speed = speed
-                self._speed_dirty = True
+                self._speed_dirty = self.active
 
     def set_levels(self, auto, floor_dbm=None, ceiling_dbm=None):
         with self._lock:
@@ -525,17 +547,23 @@ class WaterfallController:
                 self.status, self.status_text = status, text
                 self.generation += 1
 
+    # Closing the W/F socket makes the Kiwi close the audio socket that shares its
+    # URL timestamp (seen on v1.902), so switching off or going off screen never
+    # closes it: it pauses at wf_speed=0. Only detach (audio gone) closes it.
     def _reconcile(self):
         with self._lock:
-            want = self.enabled and self._server is not None
-            if want and not self.running:
+            have_server = self._server is not None
+            if have_server and self.active and not self.running:
                 self._stop = threading.Event()
                 self._view_dirty = self._speed_dirty = False
                 self._thread = threading.Thread(
                     target=self._run, args=(self._server, self._timestamp, self._stop),
                     name="kiwi-waterfall", daemon=True)
                 self._thread.start()
-            elif not want:
+            elif have_server and self.running:
+                if self._sent_speed != self._wire_speed():
+                    self._speed_dirty = True
+            elif not have_server:
                 self._stop.set()
                 stream = self._stream
                 if stream is not None and stream._socket is not None:
@@ -627,6 +655,8 @@ class WaterfallController:
             if _readable(sock, POLL_S):
                 stream.run()                       # one whole message
                 last_rx = self._clock()
+            elif not self.active:
+                last_rx = self._clock()            # paused: no lines expected
             elif self._clock() - last_rx >= RECEIVE_TIMEOUT_S:
                 raise K.KiwiConnectionError("no data for %d s" % RECEIVE_TIMEOUT_S)
 
@@ -656,7 +686,11 @@ class WaterfallController:
             self._view_dirty = self._speed_dirty = False
             self._last_view_sent = self._clock()
             return [self._view_command_locked(stream), "SET maxdb=-10 mindb=-110",
-                    "SET wf_speed=%d" % self.speed, "SET interp=13", "SET wf_comp=1"]
+                    "SET wf_speed=%d" % self._note_speed(), "SET interp=13", "SET wf_comp=1"]
+
+    def _note_speed(self):
+        self._sent_speed = self._wire_speed()
+        return self._sent_speed
 
     def _limits_changed(self, stream, stop):
         with self._lock:
@@ -676,7 +710,7 @@ class WaterfallController:
                 out.append(self._view_command_locked(stream))
             if self._speed_dirty:
                 self._speed_dirty = False
-                out.append("SET wf_speed=%d" % self.speed)
+                out.append("SET wf_speed=%d" % self._note_speed())
             return out
 
     def _on_frame(self, frame, stop):
