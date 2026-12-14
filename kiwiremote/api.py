@@ -106,7 +106,9 @@ class _Handler(BaseHTTPRequestHandler):
             hostname = host.split(":")[0]
         else:
             hostname = host
-        if not (_is_loopback(hostname) or hostname in api.extra_hosts):
+        if not (_is_loopback(hostname)
+                or hostname in api.extra_hosts
+                or hostname.strip("[]") in api.extra_hosts):
             raise ApiError("forbidden_host", "Host header %r not allowed" % host, 403)
         if api.token:
             auth = self.headers.get("Authorization", "")
@@ -203,6 +205,7 @@ class ApiServer:
             if not self.token:
                 raise ValueError("an API token is required when binding to %s (not loopback)" % host)
             self.extra_hosts.add(host)
+            self.extra_hosts.add(host.strip("[]"))
         self._httpd = None
         self._thread = None
         self.routes = {

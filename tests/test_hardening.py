@@ -12,10 +12,10 @@ from unittest.mock import patch
 
 import numpy as np
 
-from kiwiremote.api import ApiServer
+from kiwiremote.api import ApiServer, _Handler
 from kiwiremote.radio import _check_redirect, KiwiTlsError, _BoundedStream
 from kiwiremote.service import KiwiService, ApiError
-from kiwiremote.sinks import WavSink, BufferedFileSink, M4aSink, HAVE_PYAV
+from kiwiremote.sinks import WavSink, BufferedFileSink, M4aSink, HAVE_PYAV, list_output_devices, resolve_device
 from kiwiremote.state import ServerSpec
 from mod_pywebsocket._stream_base import ConnectionTerminatedException
 
@@ -140,10 +140,54 @@ class TestServiceOwnership(unittest.TestCase):
     def test_invalid_duration_does_not_change_state(self):
         svc = KiwiService(start_ticker=False)
         try:
-            for value in (float('nan'), float('inf'), -1):
+            for value in (float('nan'), float('inf'), -1, True):
                 with self.assertRaises(ApiError):
                     svc.start_recording(max_seconds=value)
                 self.assertFalse(svc.recording_info()['active'])
+        finally:
+            svc.shutdown()
+
+    def test_boolean_limits_rejected(self):
+        svc = KiwiService(start_ticker=False)
+        try:
+            for kw in ({"session_limit_min": True}, {"reset_interval_min": True}):
+                with self.assertRaises(ApiError):
+                    svc.connect("localhost", **kw)
+        finally:
+            svc.shutdown()
+
+    def test_non_string_server_rejected(self):
+        svc = KiwiService(start_ticker=False)
+        try:
+            for invalid in (None, 123, []):
+                with self.assertRaises(ApiError):
+                    svc.connect(invalid)
+        finally:
+            svc.shutdown()
+
+    def test_disconnect_proceeds_when_stop_recording_raises(self):
+        svc = KiwiService(start_ticker=False)
+        try:
+            with patch.object(svc.radio, 'stop_recording', side_effect=RuntimeError('disk full')):
+                with patch.object(svc.radio, 'disconnect') as mock_disconnect:
+                    svc.radio.state = 'connected'
+                    st = svc.disconnect()
+                    self.assertTrue(mock_disconnect.called)
+                    self.assertIsNone(st["recording_stopped"])
+        finally:
+            svc.shutdown()
+
+    def test_periodic_reset_reconnect_retry_on_failure(self):
+        svc = KiwiService(start_ticker=False)
+        try:
+            session = svc._connect('localhost', session_limit_min=0, reset_interval_min=120)
+            session.reset_until = 100.0
+            svc._clock = lambda: 105.0
+            with patch.object(svc.radio, 'connect', side_effect=RuntimeError('busy')):
+                svc.tick()
+            self.assertIsNotNone(session.reset_until)
+            self.assertGreater(session.reset_until, 105.0)
+            self.assertEqual(session.resets, 0)
         finally:
             svc.shutdown()
 
@@ -176,6 +220,27 @@ class TestTransportSafety(unittest.TestCase):
         for address in ('[2001:db8::1]:8073', 'https://[2001:db8::1]:443'):
             spec = ServerSpec.parse(address)
             self.assertEqual(ServerSpec.parse(spec.label()), spec)
+
+    def test_server_spec_sanitization(self):
+        spec = ServerSpec.parse("kiwi.example.net:8073", password="pw\r\n123", user="user\r\nname")
+        self.assertEqual(spec.password, "pw123")
+        self.assertEqual(spec.user, "username")
+
+    def test_audio_device_error_handling(self):
+        from unittest.mock import Mock
+        fake_sd = Mock()
+        fake_sd.query_devices.side_effect = RuntimeError("no audio server")
+        fake_sd.query_hostapis.side_effect = RuntimeError("no audio server")
+        with patch("kiwiremote.sinks.sd", fake_sd), patch("kiwiremote.sinks.HAVE_SOUNDDEVICE", True):
+            self.assertEqual(list_output_devices(), [])
+            self.assertIsNone(resolve_device("some|api"))
+
+    def test_extra_hosts_bracketed_ipv6_access(self):
+        api = ApiServer(None, host="2001:db8::1", token="secret")
+        handler = object.__new__(_Handler)
+        handler.server = type("Server", (), {"api": api})()
+        handler.headers = {"Host": "[2001:db8::1]:7373", "Authorization": "Bearer secret"}
+        handler._check_access()  # does not raise ApiError
 
 
 class TestHttpSafety(unittest.TestCase):

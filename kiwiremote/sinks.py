@@ -124,7 +124,11 @@ def _pulse_pa_index():
     """PortAudio device that routes into the pulse server (ALSA 'pulse' plugin)."""
     if not HAVE_SOUNDDEVICE:
         return None
-    devs = sd.query_devices()
+    try:
+        devs = sd.query_devices()
+    except Exception as e:
+        log.debug("could not query audio devices for pulse: %s", e)
+        return None
     for want in ("pulse", "pipewire", "default"):
         for idx, dev in enumerate(devs):
             if dev["name"] == want and dev["max_output_channels"] > 0:
@@ -145,8 +149,13 @@ def list_output_devices():
     if _pulse_pa_index() is not None:
         for name in list_pulse_sinks():
             out.append((PULSE_PREFIX + name, "PulseAudio/PipeWire sink: %s" % name))
-    apis = sd.query_hostapis()
-    for dev in sd.query_devices():
+    try:
+        apis = sd.query_hostapis()
+        devs = sd.query_devices()
+    except Exception as e:
+        log.warning("could not query audio devices: %s", e)
+        return out
+    for dev in devs:
         if dev["max_output_channels"] < 1:
             continue
         api = apis[dev["hostapi"]]["name"]
@@ -163,8 +172,13 @@ def resolve_device(key):
     if key.startswith(PULSE_PREFIX):
         return _pulse_pa_index()
     name, _, api = key.partition("|")
-    apis = sd.query_hostapis()
-    for idx, dev in enumerate(sd.query_devices()):
+    try:
+        apis = sd.query_hostapis()
+        devs = sd.query_devices()
+    except Exception as e:
+        log.debug("could not query audio devices to resolve %s: %s", key, e)
+        return None
+    for idx, dev in enumerate(devs):
         if dev["max_output_channels"] < 1:
             continue
         if dev["name"] == name and apis[dev["hostapi"]]["name"] == api:

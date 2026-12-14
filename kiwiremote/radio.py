@@ -672,10 +672,17 @@ class RadioController:
             sink = self._sinks.pop("file", None)
         if sink is None:
             return None
-        sink.close()
+        close_err = None
+        try:
+            sink.close()
+        except Exception as e:
+            close_err = e
+            log.warning("error closing recording sink: %s", e)
         info = {"active": False, "path": sink.current_path or sink.path, "seconds": sink.seconds(),
                 "gap_seconds": round(self.gap_seconds, 1)}
         self._emit("recording", info)
+        if close_err is not None:
+            raise close_err
         return info
 
     def recording_seconds(self):

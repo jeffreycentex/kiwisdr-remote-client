@@ -112,6 +112,8 @@ class ServerSpec:
 
         An https:// or wss:// prefix turns TLS on whatever `tls` says. With TLS
         and no port the default is 443, the https port, rather than 8073."""
+        if not isinstance(text, str):
+            raise TypeError("server address must be a string")
         t = text.strip()
         for prefix in ("http://", "https://", "ws://", "wss://"):
             if t.lower().startswith(prefix):
@@ -131,6 +133,8 @@ class ServerSpec:
             host, port = t, default_port
         if not (0 < port < 65536):
             raise ValueError("bad port %d" % port)
+        user = (user or "kiwiremote").strip().replace("\r", "").replace("\n", "")
+        password = str(password or "").replace("\r", "").replace("\n", "")
         return ServerSpec(host=host, port=port, password=password, user=user or "kiwiremote", tls=bool(tls))
 
     def label(self):

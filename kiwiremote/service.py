@@ -221,7 +221,7 @@ class KiwiService:
             except (ValueError, TypeError) as e:
                 raise ApiError("bad_request", "invalid server address: %s" % e)
         for name, v in (("session_limit_min", session_limit_min), ("reset_interval_min", reset_interval_min)):
-            if v is not None and (not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0):
+            if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0):
                 raise ApiError("bad_request", "%s must be a number >= 0" % name)
         self.radio.disconnect()
         if self.radio.running:
@@ -237,7 +237,11 @@ class KiwiService:
     @command
     def disconnect(self, reason="requested"):
         """Stops the recording too: a disconnected recording would only collect gaps."""
-        rec = self.stop_recording(reason="disconnect")
+        try:
+            rec = self.stop_recording(reason="disconnect")
+        except Exception as e:
+            log.warning("stopping recording during disconnect failed: %s", e)
+            rec = None
         with self._lock:
             s = self._session
             if s is not None and s.ended is None:
@@ -384,7 +388,7 @@ class KiwiService:
     def start_recording(self, path=None, directory=None, name=None, max_seconds=None,
                         formats=(".wav",)):
         """The API allows WAV only; the GUI passes formats to also allow .m4a/.mp4."""
-        if max_seconds is not None and (not isinstance(max_seconds, (int, float)) or not math.isfinite(max_seconds) or max_seconds <= 0):
+        if max_seconds is not None and (isinstance(max_seconds, bool) or not isinstance(max_seconds, (int, float)) or not math.isfinite(max_seconds) or max_seconds <= 0):
             raise ApiError("bad_request", "max_seconds must be a number > 0")
         if self.radio.recording_path() is not None:
             raise ApiError("conflict", "already recording to %s" % self.radio.recording_path(), 409)
@@ -481,7 +485,6 @@ class KiwiService:
                 elif s.reset_until is not None:
                     if now >= s.reset_until:
                         s.reset_until = None
-                        s.resets += 1
                         action = ("reconnect", s.spec)
                 elif (s.reset_s and s.connected_at is not None and self.radio.connected
                         and now - s.connected_at >= s.reset_s):
@@ -506,7 +509,17 @@ class KiwiService:
             self.radio.disconnect()
             self._emit("session", self.session_info())
         elif kind == "reconnect":
-            self.radio.connect(action[1])
+            try:
+                self.radio.connect(action[1])
+                with self._lock:
+                    if self._session is not None:
+                        self._session.resets += 1
+            except Exception as e:
+                log.warning("periodic reset reconnect failed; retrying in %d s: %s",
+                            self.policy.reset_pause_s, e)
+                with self._lock:
+                    if self._session is not None:
+                        self._session.reset_until = self._clock() + self.policy.reset_pause_s
             self._emit("session", self.session_info())
 
     def _status(self, text, level="info"):

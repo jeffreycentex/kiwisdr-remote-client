@@ -9,3 +9,4 @@ dist/
 *.wav
 *.m4a
 *.mp4
+.python-version
