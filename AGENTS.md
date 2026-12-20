@@ -32,7 +32,7 @@ The app is **receive-only**. rigctld accepts PTT commands and ignores them.
 - `kiwiremote/gui.py`: GUI only. Events arrive from other threads through `_Bridge` (a queued Qt signal). Buttons only *request* actions; widget state is updated from events (`state`, `recording`, `session`, `tune`), so changes made by the API and rigctld show up in the GUI.
 - `kiwiremote/sinks.py`: `SoundCardSink` (drift-locked resampling), `BufferedFileSink`, `WavSink`, `M4aSink`, and Linux PulseAudio/PipeWire helpers.
 - `kiwiremote/rigctld.py`: the NET rigctl (model 2) subset that fldigi and WSJT-X use.
-- `third_party/kiwiclient`: a pinned copy of jks-prv/kiwiclient (GPL). Don't edit it. Override its behaviour in `radio.py` instead, and update it with `fetch_kiwiclient.py`.
+- `third_party/kiwiclient`: a pinned copy of jks-prv/kiwiclient (GPL). Don't edit it. Override its behaviour in `radio.py` instead, and update it with `fetch_kiwiclient.py`. Its handshake sends `User-Agent: kiwiclient` (since 1.12): **every** WebSocket handshake, redirect hops included, must carry it, because the KiwiSDR proxy bans IPs that connect without one. `FakeKiwi` refuses handshakes without it so tests catch a regression.
 - `tests/fake_kiwi.py`: a fake KiwiSDR websocket server that sends ADPCM or raw audio and supports busy and password modes. Tests run against it. `TlsFront` puts an https front on it, using the self-signed test certificate in `tests/tls/` (for localhost and 127.0.0.1; test use only).
 
 ## Run / test

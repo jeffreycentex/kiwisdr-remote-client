@@ -286,6 +286,55 @@ class TestTls(unittest.TestCase):
             kiwi.stop()
 
 
+class TestUserAgent(unittest.TestCase):
+    """The KiwiSDR proxy bans IPs whose WebSocket handshake has no User-Agent,
+    so every hop of every stream must carry kiwiclient's."""
+
+    def test_audio_waterfall_and_redirect_hop_send_user_agent(self):
+        from kiwiremote.waterfall import WaterfallController
+        kiwi = FakeKiwi()               # refuses handshakes without a User-Agent
+        hop_agents = []
+        front = socket.socket()
+        front.bind(("127.0.0.1", 0))
+        front.listen(4)
+
+        def redirect():
+            while True:
+                try:
+                    c, _ = front.accept()
+                except OSError:
+                    return
+                with c:
+                    c.settimeout(5)
+                    req = b""
+                    while b"\r\n\r\n" not in req:       # the handshake arrives in pieces
+                        chunk = c.recv(4096)
+                        if not chunk:
+                            break
+                        req += chunk
+                    req = req.decode("latin-1")
+                    hop_agents.extend(l.split(":", 1)[1].strip() for l in req.split("\r\n")
+                                      if l.lower().startswith("user-agent:"))
+                    c.sendall(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:%d/\r\n\r\n"
+                              % kiwi.port)
+                    time.sleep(0.1)
+        threading.Thread(target=redirect, daemon=True).start()
+        ctl = RadioController(compression=False)
+        wf = WaterfallController()
+        try:
+            ctl.connect(ServerSpec("127.0.0.1", front.getsockname()[1]))
+            self.assertTrue(wait_for(lambda: ctl.connected), ctl.last_error)
+            wf.attach(ServerSpec("127.0.0.1", kiwi.port), ctl.ws_timestamp, 7074)
+            self.assertTrue(wait_for(lambda: wf.frames >= 1), wf.status_text)
+            self.assertEqual(hop_agents, ["kiwiclient"])
+            self.assertEqual(kiwi.user_agents, ["kiwiclient", "kiwiclient"])   # SND, W/F
+        finally:
+            wf.shutdown()
+            ctl.shutdown()
+            front.close()
+            kiwi.stop()
+
+
 class TestEndToEnd(unittest.TestCase):
     def test_connect_tune_record(self):
         kiwi = FakeKiwi()

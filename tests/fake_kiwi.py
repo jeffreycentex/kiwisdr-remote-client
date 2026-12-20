@@ -99,7 +99,11 @@ class AdpcmEncoder:
 
 class FakeKiwi:
     def __init__(self, sample_rate=12001.135, bandwidth_hz=30_000_000, busy=False, password=None,
-                 tlimit_password=None, wf_signal_khz=7074.0, wf_cal=-13, version_min=826):
+                 tlimit_password=None, wf_signal_khz=7074.0, wf_cal=-13, version_min=826,
+                 require_user_agent=True):
+        # Like the KiwiSDR proxy, which bans IPs that connect without a User-Agent.
+        self.require_user_agent = require_user_agent
+        self.user_agents = []
         self.wf_signal_khz = wf_signal_khz
         self.wf_cal = wf_cal
         self.version_min = version_min
@@ -153,8 +157,14 @@ class FakeKiwi:
             req = b""
             while b"\r\n\r\n" not in req:
                 req += c.recv(4096)
-            key = [l.split(b":", 1)[1].strip() for l in req.split(b"\r\n")
-                   if l.lower().startswith(b"sec-websocket-key")][0]
+            headers = {l.split(b":", 1)[0].strip().lower(): l.split(b":", 1)[1].strip()
+                       for l in req.split(b"\r\n")[1:] if b":" in l}
+            agent = headers.get(b"user-agent")
+            self.user_agents.append(agent.decode() if agent is not None else None)
+            if agent is None and self.require_user_agent:
+                c.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                return
+            key = headers[b"sec-websocket-key"]
             accept = base64.b64encode(hashlib.sha1(key + GUID.encode()).digest())
             c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
                       b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")

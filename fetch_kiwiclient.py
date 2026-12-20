@@ -15,8 +15,9 @@ import urllib.request
 import zipfile
 
 REPO = "jks-prv/kiwiclient"
-PINNED = "4eb733e6b6147f7fbeb97ced64cdac029b202d18"   # v1.11, 2026-08-03
-KEEP = ("kiwi/", "mod_pywebsocket/", "chunk/", "README.md")
+PINNED = "0ceb35e35dd58c23f866409e7e0e256cee25d851"   # v1.12 + license files, 2026-12-15
+# v1.12 sends "User-Agent: kiwiclient"; the KiwiSDR proxy bans IPs that connect without it.
+KEEP = ("kiwi/", "mod_pywebsocket/", "chunk/", "README.md", "LICENSE", "COPYRIGHT")
 
 here = os.path.dirname(os.path.abspath(__file__))
 dest = os.path.join(here, "third_party", "kiwiclient")

@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1 — 2026-12-19
+
+- Sent `User-Agent: kiwiclient` with every connection to a receiver, including redirect hops. The KiwiSDR proxy blocks connections without it and bans the address they came from. kiwiclient is updated to 1.12 (commit 0ceb35e), which also brings its GPL license and copyright files.
+
 ## 2.0 — 2026-12-13
 
 2.0 brings the digital-mode receive work (the 0.1–0.3 previews below) together
