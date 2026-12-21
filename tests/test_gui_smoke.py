@@ -38,6 +38,8 @@ class TestGui(unittest.TestCase):
             try:
                 window.show()
                 app.processEvents()
+                self.assertEqual(window.state_badge.text(), 'IDLE')
+                self.assertIn('#475569', window.state_badge.styleSheet())
                 self.assertEqual([window.tabs.tabText(i) for i in range(window.tabs.count())],
                                  ["Listen", "Audio", "DSP", "Automation", "Data", "FLAMP", "Log"])
                 with (patch.object(gui, "list_output_devices", return_value=[
@@ -105,18 +107,34 @@ class TestGui(unittest.TestCase):
                 self.assertTrue(window.quick_tune_box.isHidden())
                 presets = Path(directory) / "quicktune.txt"
                 presets.write_text("# Presets\nInvalid, inf\nA long preset name, 7101.125\n"
-                                   + "Other, 7074\n" * 16, encoding="utf-8")
+                                   + "Other, 7074\n" * 21, encoding="utf-8")
                 window._tick()
-                self.assertEqual(sum(not b.isHidden() for b in window.quick_tune_buttons), 15)
+                self.assertEqual(sum(not b.isHidden() for b in window.quick_tune_buttons), 20)
                 self.assertEqual(window.quick_tune_buttons[0].text(), "A long pre")
                 window.mode_buttons["AMN"].click()
                 window.quick_tune_buttons[0].click()
+                app.processEvents()
                 self.assertEqual(window.radio.tune.freq_hz, 7_101_125)
                 self.assertEqual(window.radio.tune.mode, "AMN")
-                presets.write_text("New, 7200\n", encoding="utf-8")
+                window.tune_up_btn.click()
+                self.assertEqual(window.radio.tune.freq_hz, 7_102_125)
+                window.tune_down_btn.click()
+                self.assertEqual(window.radio.tune.freq_hz, 7_101_125)
+                exported_presets = Path(directory) / "exported_presets.txt"
+                with patch.object(gui.QFileDialog, "getSaveFileName", return_value=(str(exported_presets), "")):
+                    window.export_presets_action.trigger()
+                self.assertIn("7101.125", exported_presets.read_text(encoding="utf-8"))
+                presets.write_text("New, 7200, LSB\n", encoding="utf-8")
                 window._tick()
                 self.assertEqual(window.quick_tune_buttons[0].text(), "New")
                 self.assertTrue(window.quick_tune_buttons[1].isHidden())
+                window.quick_tune_buttons[0].click()
+                app.processEvents()
+                self.assertEqual(window.radio.tune.freq_hz, 7_200_000)
+                self.assertEqual(window.radio.tune.mode, "LSB")
+                with patch.object(gui.QFileDialog, "getOpenFileName", return_value=(str(exported_presets), "")):
+                    window.import_presets_action.trigger()
+                self.assertEqual(window.quick_tune_buttons[0].text(), "A long pre")
                 presets.unlink()
                 window._tick()
                 self.assertTrue(window.quick_tune_box.isHidden())
@@ -158,7 +176,8 @@ class TestGui(unittest.TestCase):
                 app.processEvents()
                 self.assertEqual(window.freq.value(), 7100)
                 self.assertTrue(window.mode_buttons['LSB'].isChecked())
-                self.assertEqual(window.state_badge.text(), 'Connected')
+                self.assertEqual(window.state_badge.text(), 'CONNECTED')
+                self.assertIn('#1d4ed8', window.state_badge.styleSheet())
                 window.service.start_recording(name='gui')
                 app.processEvents()
                 self.assertTrue(window.rec_btn.isChecked())
@@ -208,16 +227,16 @@ class TestGui(unittest.TestCase):
                 window.show()
                 app.processEvents()
                 # System by default; a named theme applies and is remembered.
-                self.assertEqual(window.theme_combo.currentData(), "system")
+                self.assertTrue(window.theme_actions["system"].isChecked())
                 self.assertEqual(window.size().toTuple(), gui.DEFAULT_WINDOW_SIZE)
                 listen = window.tabs.widget(0)
                 self.assertFalse(listen.verticalScrollBar().isVisible())    # fits, waterfall included
                 self.assertGreaterEqual(window.waterfall_view.canvas.height(), 120)
-                window.theme_combo.setCurrentIndex(window.theme_combo.findData("nord"))
+                window.theme_actions["nord"].trigger()
                 self.assertEqual(settings.value("theme"), "nord")
                 self.assertLess(app.palette().color(QPalette.Window).lightness(), 128)
                 self.assertIn("#88c0d0", window.styleSheet())
-                window.theme_combo.setCurrentIndex(window.theme_combo.findData("light"))
+                window.theme_actions["light"].trigger()
                 self.assertGreater(app.palette().color(QPalette.Window).lightness(), 230)
 
                 # The waterfall follows the audio connection and tunes on click.
@@ -280,7 +299,7 @@ class TestGui(unittest.TestCase):
                 self.assertIsNone(window.waterfall.axis)
 
                 # Exit closes the window (saving settings on the way).
-                window.exit_btn.click()
+                window.exit_action.trigger()
                 app.processEvents()
                 self.assertFalse(window.isVisible())
                 self.assertFalse(settings.value("waterfall_auto_levels", type=bool))

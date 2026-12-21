@@ -312,10 +312,12 @@ class WaterfallPanel(QGroupBox):
         self.controller = controller
         self.setObjectName("waterfallBox")
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(4, 2, 4, 2)
-        outer.setSpacing(4)
+        outer.setContentsMargins(6, 4, 6, 4)
+        outer.setSpacing(5)
 
         row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
         self.toggle = QCheckBox("Waterfall")
         self.toggle.setObjectName("waterfallToggle")
         self.toggle.setToolTip("Show the Kiwi's waterfall (a second stream next to the audio)")
@@ -324,7 +326,8 @@ class WaterfallPanel(QGroupBox):
         row.addWidget(self.controls, 1)
         outer.addLayout(row)
         row = QHBoxLayout(self.controls)
-        row.setContentsMargins(0, 0, 0, 0)
+        row.setContentsMargins(0, 0, 2, 0)
+        row.setSpacing(5)
         self.span_label = QLabel("")
         self.span_label.setObjectName("subtleText")
         self.span_label.setMinimumWidth(90)
@@ -332,11 +335,12 @@ class WaterfallPanel(QGroupBox):
         row.addStretch(1)
         self.zoom_out = self._small_button("−", "Zoom out (−)", lambda: controller.zoom(-1))
         self.zoom_in = self._small_button("+", "Zoom in (+)", lambda: controller.zoom(1))
+        self.zoom_out.setMinimumWidth(30)
+        self.zoom_in.setMinimumWidth(30)
         self.band_btn = self._small_button("Band", "Show the whole band around the tuned frequency (Home)",
                                            controller.reset_view)
         for b in (self.zoom_out, self.zoom_in, self.band_btn):
             row.addWidget(b)
-        row.addSpacing(6)
         self.speed = QComboBox()
         self.speed.setAccessibleName("Waterfall speed")
         self.speed.setToolTip("Waterfall speed (lines per second)")

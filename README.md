@@ -28,7 +28,7 @@ or in the [KiwiSDR receiver list](http://rx.kiwisdr.com/).
 - **Run headless:** connect, tune and record without loading Qt.
 - **Decode digital text:** MFSK16, MFSK32, MFSK64, and Contestia 4-250 directly from the receiver audio on the Data tab.
 - **Receive FLAMP:** track missing blocks across repeated transmissions and save completed files on the FLAMP tab.
-- **Use a compact desktop:** a 680 × 680 window with Listen, Audio, DSP, Automation, Data, FLAMP and Log tabs. It follows the system's light or dark appearance; the **Theme** selector at the bottom offers Light, Dark and named schemes (the same set as Icom Remote Next). Smaller windows scroll, and window geometry is saved.
+- **Use a compact desktop:** a 680 × 680 window with Listen, Audio, DSP, Automation, Data, FLAMP and Log tabs. It follows the system's light or dark appearance; the **Theme** menu offers System, Light, Dark and named schemes (the same set as Icom Remote Next). Smaller windows scroll, and window geometry is saved.
 
 The GUI, API and hamlib tuning share one service command queue. Recording has a
 separate bounded writer, exclusive file creation, and WAV rotation at 1 GiB.
@@ -76,7 +76,7 @@ still named **KiwiSDR Remote**.
 5. Use **Automation** to configure rigctld, the API and session limits.
 6. Use **DSP** to enable the KiwiSDR noise blanker and set its gate time and threshold.
 7. Use **Log → Export log…** to save the latest 2,000 lines of the session log as plain text.
-8. Choose **Exit** (or File → Exit) to disconnect, save settings and close.
+8. Choose **File → Exit** to disconnect, save settings and close.
 
 ### Waterfall
 
@@ -186,22 +186,25 @@ off by default. Leave them off when sending audio to a digital decoder.
 
 ### Quick Tune presets
 
-**File → Edit quick-tune presets…** opens `quicktune.txt` in the app's
-configuration folder. On macOS, the path is
-`~/Library/Preferences/KiwiSDR Remote/quicktune.txt`. Add one
-`name, frequency in kHz` entry per line.
+**Presets → Edit presets…** opens an editor for `quicktune.txt` in the app's
+configuration folder (on macOS,
+`~/Library/Preferences/KiwiSDR Remote/quicktune.txt`). You can also use
+**Presets → Import presets…** and **Presets → Export presets…** to load or save
+`.txt` / `.csv` files. Each line has `name, frequency in kHz[, mode]`:
 
 ```text
-# Name, frequency in kHz
-40m FT8, 7074
-WWV, 10000
+# Name, frequency in kHz[, mode]
+40m FT8, 7074, USB
+WWV, 10000, AM
 ```
 
-The app shows up to 15 buttons, five to a row, under the tuning controls on
+The app shows up to 20 buttons, five to a row, under the tuning controls on
 **Listen**, with labels limited to 10 characters. One row fits the default
-window together with the waterfall; more rows need a taller window or scrolling. A button changes only the frequency. Lines beginning with `#`
-are ignored. Save the file to update the buttons while the app is running,
-or delete it to hide them.
+window together with the waterfall; more rows need a taller window or scrolling.
+If a mode is given, clicking the button switches both frequency and mode;
+otherwise it changes only the frequency. Lines beginning with `#` are ignored.
+Save the file to update the buttons while the app is running, or delete it to
+hide them.
 
 ### Keyboard shortcuts
 

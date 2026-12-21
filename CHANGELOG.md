@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.2 — 2026-12-20
+
+- Moved Theme selection and Exit into the menu bar (`File → Exit`, `Theme → …`) to give the Listen waterfall more vertical space.
+- Added a `Presets` menu with an in-app **Edit presets…** table dialog (Name, Freq in kHz, and optional Mode), plus **Import presets…** and **Export presets…**, and raised the preset limit to 20 buttons.
+- Replaced the plain connection-state label with a colorblind-safe status pill (`IDLE`, `CONNECTED`, `CONNECTING…`, `RECONNECTING…`, `BUSY`, `FAILED`).
+- Removed the duplicate connection prompt next to the S-meter so the **Signal** meter spans the full width.
+- Upgraded Tuning controls to match Icom Remote Next: larger `−` / `+` step buttons flanking the frequency readout, and checkable mode push buttons with a bold 2 px accent border.
+- Aligned the Waterfall toolbar buttons (`−`, `+`, `Band`, speed, and `Auto levels`) with uniform height and padding, and applied Icom Remote Next's colorblind-safe button, tab, and progress-bar contrast rules across all themes.
+
 ## 2.0.1 — 2026-12-19
 
 - Sent `User-Agent: kiwiclient` with every connection to a receiver, including redirect hops. The KiwiSDR proxy blocks connections without it and bans the address they came from. kiwiclient is updated to 1.12 (commit 0ceb35e), which also brings its GPL license and copyright files.

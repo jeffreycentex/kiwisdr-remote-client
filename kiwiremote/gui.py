@@ -12,12 +12,13 @@ from collections import deque
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSettings, QStandardPaths, Qt, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QAction, QDesktopServices, QFont, QFontDatabase, QKeySequence, QPalette
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QFont, QFontDatabase, QKeySequence, QPalette
 from PySide6.QtWidgets import (
-    QApplication, QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
-    QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
-    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QSlider, QSpinBox,
-    QScrollArea, QTabWidget, QTableWidget, QTableWidgetItem, QHeaderView, QStatusBar, QVBoxLayout, QWidget)
+    QApplication, QAbstractItemView, QAbstractSpinBox, QButtonGroup, QCheckBox, QComboBox,
+    QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
+    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
+    QPushButton, QSlider, QSpinBox, QScrollArea, QTabWidget, QTableWidget, QTableWidgetItem,
+    QHeaderView, QStatusBar, QVBoxLayout, QWidget)
 
 from . import __version__, themes
 from .api import DEFAULT_PORT as API_DEFAULT_PORT, ApiServer
@@ -37,14 +38,14 @@ log = logging.getLogger(__name__)
 PUBLIC_LIST_URL = "http://rx.kiwisdr.com/"
 STEPS_HZ = [10, 100, 500, 1000, 5000, 9000, 10000, 100000]
 MAX_HISTORY = 15
-MAX_PRESETS = 15
+MAX_PRESETS = 20
 MAX_PRESET_FILE_BYTES = 16384
 MAX_LOG_LINES = 2000
 PRESET_HEADER = (
-    '# KiwiSDR Remote quick-tune buttons: one per line, "name, frequency in kHz".\n'
-    '# Up to 15 buttons; names up to 10 characters. Lines starting with # are ignored.\n'
+    '# KiwiSDR Remote quick-tune buttons: one per line, "name, frequency in kHz[, mode]".\n'
+    '# Up to 20 buttons; names up to 10 characters. Lines starting with # are ignored.\n'
     '# Saved changes show up in the running app. Delete this file to hide the buttons.\n'
-    '# 40m FT8, 7074\n'
+    '# 40m FT8, 7074, USB\n'
 )
 
 
@@ -128,6 +129,15 @@ def apply_theme(app, name=themes.DEFAULT):
 
 
 class MainWindow(QMainWindow):
+    _STATE_BADGES = {
+        "idle": ("IDLE", "#475569"),
+        "connected": ("CONNECTED", "#1d4ed8"),
+        "connecting": ("CONNECTING…", "#b45309"),
+        "reconnecting": ("RECONNECTING…", "#b45309"),
+        "busy": ("BUSY", "#b45309"),
+        "failed": ("FAILED", "#b91c1c"),
+    }
+
     def __init__(self):
         super().__init__()
         app = QApplication.instance()
@@ -143,6 +153,7 @@ class MainWindow(QMainWindow):
         self._preset_path = Path(QStandardPaths.writableLocation(
             QStandardPaths.AppConfigLocation)) / "quicktune.txt"
         self._preset_file = None
+        self._preset_entries = []
         self.bridge = _Bridge()
         self.bridge.event.connect(self._on_event, Qt.QueuedConnection)
         emit = self.bridge.event.emit
@@ -158,6 +169,7 @@ class MainWindow(QMainWindow):
         self._data_active = False
         self._flamp_transfers = []
 
+        self._build_menus()
         self.resize(*DEFAULT_WINDOW_SIZE)
         self.setMinimumSize(560, 460)
         central = QWidget()
@@ -172,10 +184,11 @@ class MainWindow(QMainWindow):
         title.setFont(font)
         header.addWidget(title)
         header.addStretch()
-        self.state_badge = QLabel("Idle")
+        self.state_badge = QLabel()
         self.state_badge.setAccessibleName("Receiver connection state")
-        self.state_badge.setMinimumWidth(110)
+        self.state_badge.setMinimumWidth(140)
         self.state_badge.setAlignment(Qt.AlignCenter)
+        self._set_state_badge("idle")
         header.addWidget(self.state_badge)
         root.addLayout(header)
         self.tabs = QTabWidget()
@@ -205,12 +218,6 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_data_tab(), "Data")
         self.tabs.addTab(self._build_flamp_tab(), "FLAMP")
         self.tabs.addTab(self._build_log_tab(), "Log")
-        root.addLayout(self._build_bottom_bar())
-        file_menu = self.menuBar().addMenu("&File")
-        file_menu.addAction("Edit quick-tune presets…", self._edit_quick_tune)
-        quit_action = file_menu.addAction("E&xit", self.close)
-        quit_action.setShortcut(QKeySequence.Quit)
-        quit_action.setMenuRole(QAction.QuitRole)
         self.setCentralWidget(central)
         self.setStatusBar(QStatusBar())
         self.statusBar().addPermanentWidget(self.session_label)
@@ -252,27 +259,36 @@ class MainWindow(QMainWindow):
         elif isinstance(widget, QComboBox):
             widget.lineEdit().selectAll()
 
-    # ================================================================== theme
-    def _build_bottom_bar(self):
-        bottom = QHBoxLayout()
-        self.theme_combo = QComboBox()
-        self.theme_combo.setAccessibleName("Theme")
-        self.theme_combo.setToolTip("Colour theme. System follows the light/dark appearance of the OS.")
-        self.theme_combo.addItem("System", "system")
-        for key, theme in themes.THEMES.items():
-            self.theme_combo.addItem(theme.label, key)
-        self.theme_combo.setCurrentIndex(max(0, self.theme_combo.findData(self._theme_choice)))
-        self.theme_combo.currentIndexChanged.connect(self._theme_changed)
-        theme_label = QLabel("Theme")
-        theme_label.setBuddy(self.theme_combo)
-        bottom.addWidget(theme_label)
-        bottom.addWidget(self.theme_combo)
-        bottom.addStretch(1)
-        self.exit_btn = QPushButton("Exit")
-        self.exit_btn.setToolTip("Disconnect and close the application")
-        self.exit_btn.clicked.connect(self.close)        # closeEvent saves settings and shuts down
-        bottom.addWidget(self.exit_btn)
-        return bottom
+    # ================================================================== menus & theme
+    def _build_menus(self):
+        bar = self.menuBar()
+        file_menu = bar.addMenu("&File")
+        self.exit_action = file_menu.addAction("E&xit", self.close)
+        self.exit_action.setShortcut(QKeySequence.Quit)
+        self.exit_action.setMenuRole(QAction.QuitRole)
+        presets_menu = bar.addMenu("&Presets")
+        self.edit_presets_action = presets_menu.addAction("&Edit presets…", self._edit_quick_tune)
+        self.import_presets_action = presets_menu.addAction("&Import presets…", self._import_quick_tune)
+        self.export_presets_action = presets_menu.addAction("E&xport presets…", self._export_quick_tune)
+        theme_menu = bar.addMenu("&Theme")
+        self.theme_action_group = QActionGroup(self)
+        self.theme_action_group.setExclusive(True)
+        self.theme_actions = {}
+        for key, label in (("system", "System"),) + tuple((k, t.label) for k, t in themes.THEMES.items()):
+            act = theme_menu.addAction(label)
+            act.setCheckable(True)
+            act.setData(key)
+            act.setChecked(key == self._theme_choice)
+            act.triggered.connect(lambda _=False, k=key: self._theme_changed(k))
+            self.theme_action_group.addAction(act)
+            self.theme_actions[key] = act
+
+    def _set_state_badge(self, state, tooltip=None):
+        label, color = self._STATE_BADGES.get(state, (state.upper(), "#475569"))
+        self.state_badge.setText(label)
+        self.state_badge.setStyleSheet(
+            "background: %s; color: white; border-radius: 6px; padding: 6px 12px; font-weight: 600;" % color)
+        self.state_badge.setToolTip(tooltip or label.capitalize())
 
     def _apply_theme(self, app):
         """Apply the chosen theme; "system" follows the OS, also when it changes later."""
@@ -287,9 +303,11 @@ class MainWindow(QMainWindow):
         finally:
             self._applying_theme = False
 
-    def _theme_changed(self, *_):
-        self._theme_choice = self.theme_combo.currentData() or themes.DEFAULT
+    def _theme_changed(self, choice):
+        self._theme_choice = choice if choice in themes.CHOICES else themes.DEFAULT
         self.settings.setValue("theme", self._theme_choice)
+        if self._theme_choice in getattr(self, "theme_actions", {}):
+            self.theme_actions[self._theme_choice].setChecked(True)
         self._apply_theme(QApplication.instance())
 
     # ================================================================== layout
@@ -316,8 +334,6 @@ class MainWindow(QMainWindow):
         self.tls = QCheckBox("TLS (https)")
         self.tls.setToolTip("For Kiwis served over https. Without a port, 443 is used.\n"
                             "An https:// address turns this on by itself.")
-        self.conn_label = QLabel("Enter a receiver address, then choose Connect.")
-        self.conn_label.setWordWrap(True)
         self.session_label = QLabel("")                    # lives in the status bar
         self.session_label.setObjectName("subtleText")    # colour follows the theme
         self.session_label.setAccessibleName("Session limits")
@@ -338,12 +354,8 @@ class MainWindow(QMainWindow):
         opts.addStretch(1)
         g.addLayout(opts, 2, 1, 1, 2)
         g.addWidget(find_btn, 2, 3)
-        # Status and S-meter share a row, to leave height for the waterfall.
-        status = QHBoxLayout()
-        status.addWidget(self.conn_label, 3)
-        self.smeter.setMinimumWidth(200)
-        status.addWidget(self.smeter, 2)
-        g.addLayout(status, 3, 0, 1, 4)
+        g.addWidget(QLabel("Signal"), 3, 0)
+        g.addWidget(self.smeter, 3, 1, 1, 3)
         g.setColumnStretch(1, 1)
         return box
 
@@ -356,19 +368,39 @@ class MainWindow(QMainWindow):
         self.freq.setDecimals(3)
         self.freq.setRange(1.0, 32000.0)
         self.freq.setSuffix(" kHz")
-        self.freq.setKeyboardTracking(False)          # commit on Enter / arrows only
+        self.freq.setKeyboardTracking(False)          # commit on Enter / arrows / wheel only
         self.freq.setAccelerated(True)
+        self.freq.setButtonSymbols(QAbstractSpinBox.NoButtons)
         f = QFont(self.freq.font())
-        f.setPointSize(f.pointSize() + 5)
+        f.setPointSize(f.pointSize() + 8)
         f.setBold(True)
         self.freq.setFont(f)
-        self.freq.setMinimumWidth(260)
+        self.freq.setMinimumWidth(220)
         self.freq.valueChanged.connect(self._freq_edited)
+        btn_font = QFont(self.freq.font())
+        btn_font.setPointSize(btn_font.pointSize())
+        btn_font.setBold(True)
+        self.tune_down_btn = QPushButton("−")
+        self.tune_down_btn.setFont(btn_font)
+        self.tune_down_btn.setMinimumSize(46, 36)
+        self.tune_down_btn.setAutoRepeat(True)
+        self.tune_down_btn.setAccessibleName("Tune down")
+        self.tune_down_btn.setToolTip("Tune down by one step")
+        self.tune_down_btn.clicked.connect(lambda: self.freq.stepBy(-1))
+        self.tune_up_btn = QPushButton("+")
+        self.tune_up_btn.setFont(btn_font)
+        self.tune_up_btn.setMinimumSize(46, 36)
+        self.tune_up_btn.setAutoRepeat(True)
+        self.tune_up_btn.setAccessibleName("Tune up")
+        self.tune_up_btn.setToolTip("Tune up by one step")
+        self.tune_up_btn.clicked.connect(lambda: self.freq.stepBy(1))
         self.step = QComboBox()
         for s in STEPS_HZ:
             self.step.addItem(("%d Hz" % s) if s < 1000 else ("%g kHz" % (s / 1000)), s)
         self.step.currentIndexChanged.connect(self._step_changed)
+        row.addWidget(self.tune_down_btn)
         row.addWidget(self.freq, 1)
+        row.addWidget(self.tune_up_btn)
         row.addWidget(QLabel("Step"))
         row.addWidget(self.step)
         v.addLayout(row)
@@ -377,12 +409,13 @@ class MainWindow(QMainWindow):
         self.mode_group = QButtonGroup(self)
         self.mode_buttons = {}
         for name in MODES:
-            b = QRadioButton(name)
+            b = QPushButton(name, checkable=True)
+            b.setMinimumWidth(48)
             self.mode_group.addButton(b)
             self.mode_buttons[name] = b
             row.addWidget(b)
         self.mode_group.buttonClicked.connect(self._mode_clicked)
-        row.addSpacing(20)
+        row.addSpacing(12)
         row.addWidget(QLabel("Bandwidth"))
         self.passband = QSpinBox(minimum=100, maximum=12000, singleStep=100, suffix=" Hz")
         self.passband.setKeyboardTracking(False)
@@ -402,25 +435,179 @@ class MainWindow(QMainWindow):
         self.quick_tune_buttons = []
         for index in range(MAX_PRESETS):
             button = QPushButton()
-            button.clicked.connect(lambda checked=False, b=button: self._freq_edited(b.property("khz")))
+            button.clicked.connect(lambda checked=False, b=button: self._quick_tune_clicked(b))
             layout.addWidget(button, index // 5, index % 5)
             button.hide()
             self.quick_tune_buttons.append(button)
         self.quick_tune_box.hide()
         return self.quick_tune_box
 
+    def _quick_tune_clicked(self, button):
+        khz = button.property("khz")
+        mode = button.property("mode")
+        try:
+            if mode:
+                self.service.tune(freq_hz=khz * 1000.0, mode=mode, passband=DEFAULT_PASSBAND[mode])
+            else:
+                self.service.tune(freq_hz=khz * 1000.0)
+        except (ValueError, ApiError) as e:
+            self.statusBar().showMessage(str(e), 5000)
+            self._show_tune(self.radio.tune)
+
+    def _parse_quick_tune(self, contents):
+        entries = []
+        problems = []
+        for number, line in enumerate(contents.decode("utf-8-sig", errors="replace").splitlines(), 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [p.strip() for p in line.split(",")]
+            label = parts[0] if parts else ""
+            try:
+                if len(parts) < 2 or not label:
+                    raise ValueError("expected a name and frequency in kHz")
+                khz = float(parts[1])
+                if not math.isfinite(khz) or khz < MIN_FREQ_HZ / 1000:
+                    raise ValueError("expected a name and frequency in kHz")
+                mode = None
+                if len(parts) >= 3 and parts[2]:
+                    cand = parts[2].upper()
+                    if cand not in MODES:
+                        raise ValueError("unsupported mode %r" % parts[2])
+                    mode = cand
+            except ValueError as err:
+                msg = "quicktune.txt line %d: %s" % (number, err)
+                log.warning("%s", msg)
+                problems.append(msg)
+                continue
+            entries.append((label[:10], khz, mode))
+            if len(entries) == MAX_PRESETS:
+                break
+        return entries, problems
+
+    def _format_quick_tune(self, entries):
+        lines = []
+        for label, khz, mode in entries:
+            lines.append("%s, %g, %s\n" % (label, khz, mode) if mode else "%s, %g\n" % (label, khz))
+        return PRESET_HEADER + "".join(lines)
+
     def _edit_quick_tune(self):
+        self._reload_quick_tune()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Edit presets")
+        dlg.resize(440, 320)
+        layout = QVBoxLayout(dlg)
+        table = QTableWidget(0, 3)
+        table.setHorizontalHeaderLabels(["Name", "Freq (kHz)", "Mode"])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        layout.addWidget(table)
+
+        def _add_row(entry=None):
+            r = table.rowCount()
+            if r >= MAX_PRESETS:
+                return
+            table.insertRow(r)
+            label, khz, mode = entry if entry is not None else ("", None, None)
+            table.setItem(r, 0, QTableWidgetItem(label))
+            table.setItem(r, 1, QTableWidgetItem(("%g" % khz) if khz is not None else ""))
+            mode_cb = QComboBox()
+            mode_cb.addItem("", "")
+            for m in MODES:
+                mode_cb.addItem(m, m)
+            if mode:
+                mode_cb.setCurrentText(mode)
+            table.setCellWidget(r, 2, mode_cb)
+
+        for entry in self._preset_entries:
+            _add_row(entry)
+
+        btns = QHBoxLayout()
+        add_btn = QPushButton("Add")
+        add_btn.clicked.connect(lambda: _add_row(None))
+        del_btn = QPushButton("Remove")
+        del_btn.clicked.connect(lambda: table.removeRow(table.currentRow()) if table.currentRow() >= 0 else None)
+        btns.addWidget(add_btn)
+        btns.addWidget(del_btn)
+        btns.addStretch(1)
+        layout.addLayout(btns)
+        box = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        box.accepted.connect(dlg.accept)
+        box.rejected.connect(dlg.reject)
+        layout.addWidget(box)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        lines = []
+        for r in range(table.rowCount()):
+            name = (table.item(r, 0).text() if table.item(r, 0) else "").strip()
+            khz = (table.item(r, 1).text() if table.item(r, 1) else "").strip()
+            if not name and not khz:
+                continue
+            mode = table.cellWidget(r, 2).currentData() or ""
+            parts = [name, khz]
+            if mode:
+                parts.append(mode)
+            lines.append(", ".join(parts))
+        entries, problems = self._parse_quick_tune("\n".join(lines).encode("utf-8"))
+        if problems:
+            QMessageBox.warning(self, "Edit presets", "\n".join(problems))
         try:
             self._preset_path.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                with self._preset_path.open("x", encoding="utf-8") as presets:
-                    presets.write(PRESET_HEADER)
-            except FileExistsError:
-                pass
-            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._preset_path))):
-                raise OSError("No editor opened %s" % self._preset_path)
-        except OSError as e:
-            QMessageBox.warning(self, "Quick Tune", str(e))
+            self._preset_path.write_text(self._format_quick_tune(entries), encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, "Edit presets", str(exc))
+            return
+        self._preset_file = None
+        self._reload_quick_tune()
+
+    def _import_quick_tune(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import presets", "", "Frequency files (*.txt *.csv);;All files (*)")
+        if not path:
+            return
+        try:
+            with open(path, "rb") as source:
+                contents = source.read(MAX_PRESET_FILE_BYTES + 1)
+        except OSError as exc:
+            QMessageBox.warning(self, "Import presets", str(exc))
+            return
+        if len(contents) > MAX_PRESET_FILE_BYTES:
+            QMessageBox.warning(self, "Import presets",
+                                "Preset file exceeds %d bytes." % MAX_PRESET_FILE_BYTES)
+            return
+        entries, _ = self._parse_quick_tune(contents)
+        if not entries:
+            QMessageBox.warning(self, "Import presets",
+                                "No valid 'name, kHz' entries were found.")
+            return
+        try:
+            self._preset_path.parent.mkdir(parents=True, exist_ok=True)
+            self._preset_path.write_bytes(contents)
+        except OSError as exc:
+            QMessageBox.warning(self, "Import presets", str(exc))
+            return
+        self._preset_file = None
+        self._reload_quick_tune()
+        self.statusBar().showMessage("Imported %d preset%s" % (len(entries), "" if len(entries) == 1 else "s"), 5000)
+
+    def _export_quick_tune(self):
+        self._reload_quick_tune()
+        if not self._preset_entries:
+            QMessageBox.information(self, "Export presets", "There are no presets to export.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export presets", "quicktune.txt",
+            "Frequency files (*.txt *.csv);;All files (*)")
+        if not path:
+            return
+        try:
+            text = (self._preset_file.decode("utf-8-sig", errors="replace")
+                    if self._preset_file else self._format_quick_tune(self._preset_entries))
+            Path(path).write_text(text, encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, "Export presets", str(exc))
+            return
+        self.statusBar().showMessage("Presets exported to %s" % path, 5000)
 
     def _reload_quick_tune(self):
         try:
@@ -437,28 +624,17 @@ class MainWindow(QMainWindow):
             log.warning("quicktune.txt exceeds %d bytes", MAX_PRESET_FILE_BYTES)
             return
 
-        entries = []
-        for number, line in enumerate(contents.decode("utf-8-sig", errors="replace").splitlines(), 1):
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            label, separator, freq = line.rpartition(",")
-            label = label.strip()
-            try:
-                khz = float(freq)
-                if not separator or not label or not math.isfinite(khz) or khz < MIN_FREQ_HZ / 1000:
-                    raise ValueError
-            except ValueError:
-                log.warning("quicktune.txt line %d: expected a name and frequency in kHz", number)
-                continue
-            entries.append((label[:10], khz))
-            if len(entries) == MAX_PRESETS:
-                break
+        entries, _ = self._parse_quick_tune(contents)
+        self._preset_entries = entries
 
-        for button, (label, khz) in zip(self.quick_tune_buttons, entries):
+        for button, (label, khz, mode) in zip(self.quick_tune_buttons, entries):
             button.setText(label.replace("&", "&&"))
             button.setProperty("khz", khz)
-            button.setToolTip("%s · %g kHz" % (label, khz))
+            button.setProperty("mode", mode)
+            tip = "%s · %g kHz" % (label, khz)
+            if mode:
+                tip += " · %s" % mode
+            button.setToolTip(tip)
             button.show()
         for button in self.quick_tune_buttons[len(entries):]:
             button.hide()
@@ -1414,10 +1590,8 @@ class MainWindow(QMainWindow):
         elif kind == "status":
             text, level = payload
             self.statusBar().showMessage(text)
-            self.conn_label.setText(text)
-            self.conn_label.setObjectName("errorText" if level == "error" else "")
-            self.conn_label.style().unpolish(self.conn_label)
-            self.conn_label.style().polish(self.conn_label)
+            if level == "error":
+                self.state_badge.setToolTip(text)
         elif kind == "recording":
             self._set_rec_button(payload["active"])
             if payload["active"]:
@@ -1435,11 +1609,7 @@ class MainWindow(QMainWindow):
             self._show_session(payload)
         elif kind == "state":
             state = payload[0]
-            self.state_badge.setText(state.capitalize())
-            colors = {"connected": "#166534", "failed": "#b42332", "busy": "#92400e",
-                      "connecting": "#1d4ed8", "reconnecting": "#92400e"}
-            color = colors.get(state, "#475569")
-            self.state_badge.setStyleSheet("background: %s; color: white; border-radius: 10px; padding: 5px 12px" % color)
+            self._set_state_badge(state)
             info = self.service.session_info() or {}
             idle = state in ("idle", "failed") and "reset_in_progress_s" not in info
             self.connect_btn.setText("Connect" if idle else "Disconnect")
