@@ -13,13 +13,17 @@ Threading model
   forwards them into Qt signals so they are delivered on the GUI thread.
 """
 
+import collections
 import logging
+import queue
 import socket
 import ssl
 import threading
 import time
 import types
 from urllib.parse import quote, urlparse
+
+import numpy as np
 
 from . import kiwi_import as K
 from .dsp import AudioFilter, DEFAULT_AUDIO_BANDPASS, DEFAULT_AUDIO_NOTCH
@@ -48,6 +52,8 @@ MAX_GAP_FILL = 1800.0          # seconds of silence inserted at most for one gap
 BUSY_DELAY = 15.0
 SMETER_INTERVAL = 0.1
 MAX_HTTP_REDIRECTS = 5
+AUDIO_RING_SECONDS = 60.0
+MAX_AUDIO_SUBSCRIBERS = 4
 
 
 class KiwiRedirectLoopError(K.KiwiDownError):
@@ -316,6 +322,13 @@ class RadioController:
         self._limits = (MIN_FREQ_HZ, DEFAULT_MAX_FREQ_HZ)
         self._sink_lock = threading.Lock()
         self._sinks = {}       # 'card' / 'card2' / 'file' / 'data' -> sink
+        self._audio_muted = False
+        self._audio_tap_lock = threading.Lock()
+        self._ring_post = collections.deque()
+        self._ring_post_s = 0.0
+        self._ring_raw = collections.deque()
+        self._ring_raw_s = 0.0
+        self._audio_subscribers = []
         self._last_smeter = 0.0
         self._last_audio = None    # monotonic time of the last audio block
         self.rssi = None
@@ -613,13 +626,120 @@ class RadioController:
         if now - self._last_smeter >= SMETER_INTERVAL:
             self._last_smeter = now
             self._emit("smeter", rssi)
+        self._record_audio_tap(samples, raw_samples)
+        muted_block = None
         with self._sink_lock:
             for name, sink in list(self._sinks.items()):
                 try:
-                    sink.write(raw_samples if name == "data" and raw_samples is not None else samples)
+                    if name == "data":
+                        block = raw_samples if raw_samples is not None else samples
+                    elif name in ("card", "card2") and self._audio_muted:
+                        if muted_block is None:
+                            muted_block = np.zeros_like(samples)
+                        block = muted_block
+                    else:
+                        block = samples
+                    sink.write(block)
                 except Exception as e:
                     log.exception("sink %s failed", name)
                     self._drop_sink(name, "Audio output '%s' stopped: %s" % (name, e))
+
+    # ------------------------------------------------------------------ audio tap / mute
+    @property
+    def audio_muted(self):
+        return self._audio_muted
+
+    def set_audio_mute(self, muted):
+        self._audio_muted = bool(muted)
+
+    def _record_audio_tap(self, samples, raw_samples=None):
+        arr = np.asarray(samples, dtype="<i2")
+        if not len(arr):
+            return
+        rate = float(self._rate or 12000.0)
+        dur = len(arr) / rate
+        post_bytes = arr.tobytes()
+        if raw_samples is None or raw_samples is samples:
+            raw_bytes = post_bytes
+        else:
+            raw_bytes = np.asarray(raw_samples, dtype="<i2").tobytes()
+        with self._audio_tap_lock:
+            self._ring_post.append((rate, post_bytes, dur))
+            self._ring_post_s += dur
+            while self._ring_post_s > AUDIO_RING_SECONDS and len(self._ring_post) > 1:
+                _, _, oldest_dur = self._ring_post.popleft()
+                self._ring_post_s -= oldest_dur
+            self._ring_raw.append((rate, raw_bytes, dur))
+            self._ring_raw_s += dur
+            while self._ring_raw_s > AUDIO_RING_SECONDS and len(self._ring_raw) > 1:
+                _, _, oldest_dur = self._ring_raw.popleft()
+                self._ring_raw_s -= oldest_dur
+            for q, is_raw in list(self._audio_subscribers):
+                item = (rate, raw_bytes if is_raw else post_bytes)
+                try:
+                    q.put_nowait(item)
+                except queue.Full:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        q.put_nowait(item)
+                    except queue.Full:
+                        pass
+
+    def recent_audio(self, seconds, raw=False):
+        """Return list of (rate_hz, pcm_int16_bytes) covering up to the last `seconds`."""
+        want = float(seconds)
+        if want <= 0:
+            return []
+        with self._audio_tap_lock:
+            ring = self._ring_raw if raw else self._ring_post
+            items = list(ring)
+        selected = []
+        acc = 0.0
+        for rate, data, dur in reversed(items):
+            if acc + dur > want and acc > 0:
+                need_samples = int(round((want - acc) * rate))
+                if need_samples > 0:
+                    selected.append((rate, data[-need_samples * 2:]))
+                break
+            selected.append((rate, data))
+            acc += dur
+            if acc >= want:
+                break
+        selected.reverse()
+        return selected
+
+    def subscribe_audio(self, raw=False):
+        """Subscribe to live (rate_hz, pcm_int16_bytes) audio chunks."""
+        with self._audio_tap_lock:
+            if len(self._audio_subscribers) >= MAX_AUDIO_SUBSCRIBERS:
+                raise RuntimeError("too many concurrent audio streams (max %d)" % MAX_AUDIO_SUBSCRIBERS)
+            q = queue.Queue(maxsize=64)
+            self._audio_subscribers.append((q, bool(raw)))
+            return q
+
+    def unsubscribe_audio(self, q):
+        with self._audio_tap_lock:
+            self._audio_subscribers = [(sq, raw) for sq, raw in self._audio_subscribers if sq is not q]
+
+    def close_audio_streams(self):
+        with self._audio_tap_lock:
+            subs = list(self._audio_subscribers)
+            self._audio_subscribers.clear()
+        for q, _ in subs:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(None)
+                except queue.Full:
+                    pass
 
     # ------------------------------------------------------------------ sinks
     def _sink_set_rate(self, name, sink):
@@ -705,6 +825,7 @@ class RadioController:
         return sink.stats() if sink else {}
 
     def shutdown(self):
+        self.close_audio_streams()
         self.disconnect()
         self.stop_recording()
         self._install_sink("data", None)

@@ -88,6 +88,15 @@ def _safe(text):
     return _SAFE.sub("_", str(text)).strip("._") or "x"
 
 
+def s_units(dbm):
+    """dBm -> 'S7', 'S9+20' (HF convention: S9 = -73 dBm, 6 dB per S-unit)."""
+    if dbm >= -73:
+        over = int(round(dbm + 73))
+        return "S9+%d" % over if over >= 1 else "S9"
+    s = max(0, 9 + int(round((dbm + 73) / 6)))
+    return "S%d" % s
+
+
 class _Session:
     def __init__(self, spec, limit_override, reset_override):
         self.spec = spec
@@ -117,6 +126,17 @@ class KiwiService:
         self._rec_max = None
         self._data_session = 0
         self._data_decoder = None
+        self._data_lock = threading.Lock()
+        self._data_log_file = None
+        self._data_log_path = None
+        self._data_text_buf = ""
+        self._data_text_base = 0
+        self._data_text_seq = 0
+        self._data_info = {
+            "active": False, "state": "stopped", "mode": None,
+            "sweetspot_hz": None, "squelch": True, "threshold": 20,
+            "quality": 0, "log_path": None,
+        }
         from .flamp import FlampWorker
         self._flamp = FlampWorker(self._emit)
         self.radio = RadioController(on_event=self._on_radio_event, compression=compression)
@@ -151,15 +171,59 @@ class KiwiService:
         self._emit(kind, payload)
 
     def _on_data_event(self, kind, payload):
+        if payload["session"] != self._data_session:
+            return
         if kind == "data_raw":
             self._flamp.feed(payload["data"])
             return
-        if kind == "data_state" and not payload["active"]:
-            try:
-                self._flamp.submit("flush")
-            except RuntimeError as error:
-                self._emit("flamp_status", str(error))
+        if kind == "data_text":
+            text = payload["text"]
+            with self._data_lock:
+                self._data_text_buf += text
+                self._data_text_seq += len(text)
+                if len(self._data_text_buf) > 65536:
+                    drop = len(self._data_text_buf) - 65536
+                    self._data_text_buf = self._data_text_buf[drop:]
+                    self._data_text_base += drop
+                log_file = self._data_log_file
+                if log_file is not None:
+                    try:
+                        log_file.write(text)
+                        log_file.flush()
+                    except OSError:
+                        log.exception("digital text log write failed")
+                        self._close_data_log_locked()
+        elif kind == "data_quality":
+            with self._data_lock:
+                self._data_info["quality"] = round(payload["value"])
+        elif kind == "data_state":
+            from .digital import api_data_mode
+            with self._data_lock:
+                self._data_info["active"] = bool(payload["active"])
+                self._data_info["state"] = payload["state"]
+                if "mode" in payload:
+                    self._data_info["mode"] = api_data_mode(payload["mode"])
+                if "sweetspot_hz" in payload:
+                    self._data_info["sweetspot_hz"] = payload["sweetspot_hz"]
+                if not payload["active"]:
+                    self._data_info["quality"] = 0
+                    self._close_data_log_locked()
+                    self._data_info["log_path"] = None
+            if not payload["active"]:
+                try:
+                    self._flamp.submit("flush")
+                except RuntimeError as error:
+                    self._emit("flamp_status", str(error))
         self._emit(kind, payload)
+
+    def _close_data_log_locked(self):
+        f, self._data_log_file = self._data_log_file, None
+        self._data_log_path = None
+        if f is not None:
+            try:
+                f.close()
+            except OSError:
+                pass
 
     def _apply_policy(self, s):
         p = self.policy
@@ -293,39 +357,329 @@ class KiwiService:
     def set_noise_filters(self, denoise, auto_notch):
         self.radio.set_noise_filters(denoise, auto_notch)
 
-    @command
-    def start_data(self, mode, sweetspot_hz=1500, *, squelch=True, threshold=20, source=None):
-        from .digital import DataDecoderSink, validate_data_mode
+    def _start_data_impl(self, mode, sweetspot_hz=1500, *, squelch=True, threshold=20,
+                         source=None, log_path=None):
+        from .digital import DataDecoderSink, api_data_mode, validate_data_mode
+        from .sinks import _reserve_file
         center = validate_data_mode(mode, sweetspot_hz)
         if type(threshold) is not int or not 0 <= threshold <= 100:
             raise ValueError("squelch threshold must be between 0 and 100")
         if source is not None:
             from .audiofile import local_audio_path
             source = local_audio_path(source)
-        self.stop_data()
+        self._stop_data_impl()
         self._flamp.submit("reset")
+        opened_path = None
+        opened_file = None
+        if log_path is not None:
+            import io
+            os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
+            opened_path, raw_file, _ = _reserve_file(log_path)
+            opened_file = io.TextIOWrapper(raw_file, encoding="utf-8")
         self._data_session += 1
-        sink = DataDecoderSink(mode, center, self._on_data_event, self._data_session,
-                               squelch=squelch, threshold=threshold, source=source)
+        with self._data_lock:
+            self._data_log_file = opened_file
+            self._data_log_path = opened_path
+            self._data_info.update({
+                "active": True, "state": "waiting",
+                "mode": api_data_mode(mode), "sweetspot_hz": center,
+                "squelch": bool(squelch), "threshold": threshold,
+                "quality": 0, "log_path": opened_path,
+            })
         try:
-            if source is None and not self.radio.set_data_decoder(sink):
-                raise RuntimeError("Could not start digital decoder")
+            sink = DataDecoderSink(mode, center, self._on_data_event, self._data_session,
+                                   squelch=squelch, threshold=threshold, source=source)
+            try:
+                if source is None and not self.radio.set_data_decoder(sink):
+                    raise RuntimeError("Could not start digital decoder")
+            except Exception:
+                sink.close()
+                raise
         except Exception:
-            sink.close()
+            with self._data_lock:
+                self._close_data_log_locked()
+                self._data_info.update({"active": False, "state": "stopped", "log_path": None})
             raise
         self._data_decoder = sink
 
+    def _stop_data_impl(self):
+        was_active = self._data_decoder is not None
+        self.radio.set_data_decoder(None)
+        sink, self._data_decoder = self._data_decoder, None
+        if sink is not None and sink.source is not None:
+            sink.close()
+        with self._data_lock:
+            self._close_data_log_locked()
+            self._data_info["active"] = False
+            self._data_info["state"] = "stopped"
+            self._data_info["quality"] = 0
+            self._data_info["log_path"] = None
+        return was_active
+
+    @command
+    def start_data(self, mode, sweetspot_hz=1500, *, squelch=True, threshold=20, source=None, log_path=None):
+        self._start_data_impl(mode, sweetspot_hz, squelch=squelch, threshold=threshold,
+                              source=source, log_path=log_path)
+
     @command
     def stop_data(self):
-        self.radio.set_data_decoder(None)
-        if self._data_decoder is not None and self._data_decoder.source is not None:
-            self._data_decoder.close()
-        self._data_decoder = None
+        return self._stop_data_impl()
 
     @command
     def set_data_squelch(self, enabled, threshold):
+        if type(threshold) is not int or not 0 <= threshold <= 100:
+            raise ValueError("squelch threshold must be between 0 and 100")
+        with self._data_lock:
+            self._data_info["squelch"] = bool(enabled)
+            self._data_info["threshold"] = threshold
         if self._data_decoder is not None:
             self._data_decoder.set_squelch(enabled, threshold)
+        self._emit("data_squelch", {"squelch": bool(enabled), "threshold": threshold})
+
+    def data_info(self):
+        with self._data_lock:
+            return dict(self._data_info)
+
+    def data_text_since(self, since=0):
+        if isinstance(since, bool) or not isinstance(since, int) or since < 0:
+            raise ApiError("bad_request", "since must be a non-negative integer")
+        with self._data_lock:
+            truncated = since < self._data_text_base
+            start = 0 if truncated else min(since - self._data_text_base, len(self._data_text_buf))
+            return {
+                "seq": self._data_text_seq,
+                "text": self._data_text_buf[start:],
+                "truncated": truncated,
+            }
+
+    @command
+    def api_start_data(self, mode, sweetspot_hz=1500, *, squelch=True, threshold=20,
+                       log_path=None, log_dir=None, log_name=None):
+        from .digital import normalize_api_data_mode
+        try:
+            _, ui_mode = normalize_api_data_mode(mode)
+        except ValueError as e:
+            raise ApiError("bad_request", str(e)) from e
+        resolved_log = None
+        if log_path is not None or log_dir is not None or log_name is not None:
+            resolved_log = self.recording_path_for(
+                path=log_path, directory=log_dir, name=log_name, ext=".txt", formats=(".txt",))
+        try:
+            self._start_data_impl(ui_mode, sweetspot_hz, squelch=bool(squelch),
+                                  threshold=threshold, log_path=resolved_log)
+        except ValueError as e:
+            raise ApiError("bad_request", str(e)) from e
+        except (OSError, RuntimeError) as e:
+            raise ApiError("io_error", str(e), 500) from e
+        return self.data_info()
+
+    @command
+    def api_stop_data(self):
+        was_active = self._stop_data_impl()
+        return was_active, self.data_info()
+
+    @command
+    def api_set_data_squelch(self, squelch=None, threshold=None):
+        with self._data_lock:
+            cur_sq = self._data_info["squelch"]
+            cur_th = self._data_info["threshold"]
+        sq = cur_sq if squelch is None else bool(squelch)
+        th = cur_th if threshold is None else threshold
+        if type(th) is not int or not 0 <= th <= 100:
+            raise ApiError("bad_request", "threshold must be an integer between 0 and 100")
+        with self._data_lock:
+            self._data_info["squelch"] = sq
+            self._data_info["threshold"] = th
+        if self._data_decoder is not None:
+            self._data_decoder.set_squelch(sq, th)
+        self._emit("data_squelch", {"squelch": sq, "threshold": th})
+        return self.data_info()
+
+    def flamp_info(self):
+        return self._flamp.state()
+
+    @command
+    def api_configure_flamp(self, directory=None, auto_save=None):
+        cur = self._flamp.state()
+        target_dir = cur["directory"] if directory is None else directory
+        if target_dir is None or not str(target_dir).strip():
+            raise ApiError("bad_request", "dir is required when no FLAMP receive folder is configured")
+        folder = os.path.abspath(os.path.expanduser(str(target_dir)))
+        target_auto = cur["auto_save"] if auto_save is None else bool(auto_save)
+        try:
+            self._flamp.submit("configure", (folder, target_auto))
+        except RuntimeError as e:
+            raise ApiError("internal_error", str(e), 500) from e
+        self._emit("flamp_config", {"directory": folder, "auto_save": target_auto})
+        return {"directory": folder, "auto_save": target_auto, "transfers": cur["transfers"]}
+
+    @command
+    def api_clear_flamp(self, identifier=None):
+        if identifier is not None:
+            identifier = str(identifier).strip().upper()
+            if not re.fullmatch(r"[0-9A-F]{4}", identifier):
+                raise ApiError("bad_request", "id must be a 4-character hex FLAMP transfer ID")
+        try:
+            self._flamp.submit("clear", identifier)
+        except RuntimeError as e:
+            raise ApiError("internal_error", str(e), 500) from e
+        return self.flamp_info()
+
+    def dsp_info(self):
+        from .dsp import HAVE_SCIPY
+        (bp_en, bp_c, bp_w), (n_en, n_c, n_w) = self.radio.audio_filters
+        denoise, auto_notch = self.radio.noise_filters
+        nb_en, nb_gate, nb_thresh = self.radio.noise_blanker
+        return {
+            "bandpass_enabled": bool(bp_en),
+            "bandpass_center": float(bp_c),
+            "bandpass_width": float(bp_w),
+            "notch_enabled": bool(n_en),
+            "notch_center": float(n_c),
+            "notch_width": float(n_w),
+            "nr": bool(denoise),
+            "auto_notch": bool(auto_notch),
+            "nb": bool(nb_en),
+            "nb_gate_us": int(nb_gate),
+            "nb_threshold": int(nb_thresh),
+            "scipy_available": bool(HAVE_SCIPY),
+        }
+
+    @command
+    def api_set_dsp(self, settings):
+        from .dsp import HAVE_SCIPY
+        allowed = (
+            "bandpass_enabled", "bandpass_center", "bandpass_width",
+            "notch_enabled", "notch_center", "notch_width",
+            "nr", "auto_notch", "nb", "nb_gate_us", "nb_threshold",
+        )
+        if "manual_notch" in settings:
+            raise ApiError("bad_request", "manual_notch is not supported on KiwiSDR; use notch_enabled or auto_notch")
+        if not any(k in settings for k in allowed):
+            raise ApiError("bad_request", "give at least one DSP setting (%s)" % ", ".join(allowed))
+
+        (bp_en, bp_c, bp_w), (n_en, n_c, n_w) = self.radio.audio_filters
+        denoise, auto_notch = self.radio.noise_filters
+        nb_en, nb_gate, nb_thresh = self.radio.noise_blanker
+
+        new_bp_en = settings.get("bandpass_enabled", bp_en)
+        new_bp_c = int(round(settings["bandpass_center"])) if "bandpass_center" in settings else bp_c
+        new_bp_w = int(round(settings["bandpass_width"])) if "bandpass_width" in settings else bp_w
+        new_n_en = settings.get("notch_enabled", n_en)
+        new_n_c = int(round(settings["notch_center"])) if "notch_center" in settings else n_c
+        new_n_w = int(round(settings["notch_width"])) if "notch_width" in settings else n_w
+        new_nr = settings.get("nr", denoise)
+        new_an = settings.get("auto_notch", auto_notch)
+        new_nb_en = settings.get("nb", nb_en)
+        new_nb_gate = int(round(settings["nb_gate_us"])) if "nb_gate_us" in settings else nb_gate
+        new_nb_thresh = int(round(settings["nb_threshold"])) if "nb_threshold" in settings else nb_thresh
+
+        if (new_bp_en or new_n_en) and not HAVE_SCIPY:
+            raise ApiError("bad_request", "SciPy is required to enable audio bandpass or notch filters")
+        if new_bp_c <= 0 or new_bp_w <= 0:
+            raise ApiError("bad_request", "bandpass_center and bandpass_width must be positive")
+        if new_n_c <= 0 or new_n_w <= 0:
+            raise ApiError("bad_request", "notch_center and notch_width must be positive")
+        if not 100 <= new_nb_gate <= 5000 or not 0 <= new_nb_thresh <= 100:
+            raise ApiError("bad_request", "nb_gate_us must be 100-5000 and nb_threshold 0-100")
+
+        self.radio.set_audio_filter(new_bp_en, new_bp_c, new_bp_w, notch=False)
+        self.radio.set_audio_filter(new_n_en, new_n_c, new_n_w, notch=True)
+        self.radio.set_noise_filters(new_nr, new_an)
+        self.radio.set_noise_blanker(new_nb_en, new_nb_gate, new_nb_thresh)
+        info = self.dsp_info()
+        self._emit("dsp", info)
+        return info
+
+    def audio_info(self):
+        return {
+            "output": any(name in self.radio._sinks for name in ("card", "card2")),
+            "muted": bool(self.radio.audio_muted),
+        }
+
+    @command
+    def api_set_audio(self, mute=None):
+        if mute is None:
+            raise ApiError("bad_request", "give mute (true or false)")
+        if not isinstance(mute, bool):
+            raise ApiError("bad_request", "mute must be a boolean")
+        self.radio.set_audio_mute(mute)
+        info = self.audio_info()
+        self._emit("audio", info)
+        return info
+
+    def capture_audio_clip(self, seconds=10.0, *, source="recent", raw=False, rate=48000):
+        """Return a mono 16-bit WAV clip from the rolling ring or live stream."""
+        import io
+        import queue
+        import wave
+        import numpy as np
+        from .resample import StreamResampler
+
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds):
+            raise ApiError("bad_request", "seconds must be a finite number")
+        seconds = float(seconds)
+        if not 0.5 <= seconds <= 60.0:
+            raise ApiError("bad_request", "seconds must be between 0.5 and 60")
+        if source not in ("recent", "live"):
+            raise ApiError("bad_request", "source must be 'recent' or 'live'")
+        if rate not in (8000, 16000, 24000, 48000):
+            raise ApiError("bad_request", "rate must be one of 8000, 16000, 24000, 48000")
+
+        if source == "recent":
+            segments = self.radio.recent_audio(seconds, raw=bool(raw))
+        else:
+            try:
+                q = self.radio.subscribe_audio(raw=bool(raw))
+            except RuntimeError as e:
+                raise ApiError("conflict", str(e), 409) from e
+            segments = []
+            got_s = 0.0
+            deadline = time.monotonic() + seconds + 2.0
+            try:
+                while got_s < seconds and time.monotonic() < deadline:
+                    wait = min(0.2, max(0.01, deadline - time.monotonic()))
+                    try:
+                        item = q.get(timeout=wait)
+                    except queue.Empty:
+                        continue
+                    if item is None:
+                        break
+                    in_rate, chunk = item
+                    if chunk:
+                        segments.append((in_rate, chunk))
+                        got_s += (len(chunk) // 2) / float(in_rate)
+            finally:
+                self.radio.unsubscribe_audio(q)
+
+        out_parts = []
+        resampler = None
+        cur_rate = None
+        for in_rate, chunk in segments:
+            if not chunk:
+                continue
+            if abs(float(in_rate) - float(rate)) < 1e-3:
+                out_parts.append(chunk)
+            else:
+                if resampler is None or cur_rate != in_rate:
+                    resampler = StreamResampler(in_rate, rate)
+                    cur_rate = in_rate
+                samples = np.frombuffer(chunk, dtype="<i2").astype(np.float32) / 32768.0
+                resampled = resampler.process(samples)
+                out_parts.append(np.clip(np.rint(resampled * 32767.0), -32768, 32767).astype("<i2").tobytes())
+
+        pcm = b"".join(out_parts)
+        max_bytes = int(round(seconds * rate)) * 2
+        if len(pcm) > max_bytes:
+            pcm = pcm[:max_bytes] if source == "live" else pcm[-max_bytes:]
+
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(rate)
+            wf.writeframes(pcm)
+        return buf.getvalue()
 
     @command
     def configure_flamp(self, directory, auto_save=True):
@@ -343,12 +697,12 @@ class KiwiService:
         self._flamp.submit("clear", identifier)
 
     # ------------------------------------------------------------------ recording
-    def recording_path_for(self, path=None, directory=None, name=None, formats=(".wav",)):
+    def recording_path_for(self, path=None, directory=None, name=None, formats=(".wav",), ext=".wav"):
         if path:
             path = os.path.expanduser(path)
-            root, ext = os.path.splitext(path)
-            if ext.lower() not in formats:
-                if ext:
+            root, fext = os.path.splitext(path)
+            if fext.lower() not in formats:
+                if fext:
                     raise ApiError("bad_request", "only %s recordings are supported" % "/".join(formats))
                 path = root + formats[0]
         else:
@@ -375,12 +729,12 @@ class KiwiService:
             except (KeyError, IndexError, ValueError) as e:
                 raise ApiError("bad_request", "bad name template (fields: %s): %s"
                                % (", ".join(sorted(fields)), e))
-            base = _safe(os.path.splitext(base)[0] if base.lower().endswith(".wav") else base)
-            path = os.path.join(directory, base + ".wav")
-        root, ext = os.path.splitext(path)
+            base = _safe(os.path.splitext(base)[0] if base.lower().endswith(ext) else base)
+            path = os.path.join(directory, base + ext)
+        root, fext = os.path.splitext(path)
         n = 1
         while os.path.exists(path):            # never overwrite an earlier recording
-            path = "%s_%d%s" % (root, n, ext)
+            path = "%s_%d%s" % (root, n, fext)
             n += 1
         return path
 
@@ -448,6 +802,7 @@ class KiwiService:
 
     def status(self):
         r = self.radio
+        audio = self.audio_info()
         return {
             "app_version": __version__,
             "state": r.state,
@@ -456,9 +811,13 @@ class KiwiService:
             "last_error": r.last_error,
             "tune": self.tune_info(),
             "s_meter_dbm": None if r.rssi is None or not r.connected else round(r.rssi, 1),
+            "s_meter": None if r.rssi is None or not r.connected else s_units(r.rssi),
             "session": self.session_info(),
             "recording": self.recording_info(),
-            "audio_output": any(name in r._sinks for name in ("card", "card2")),
+            "audio_output": audio["output"],
+            "audio": audio,
+            "data": self.data_info(),
+            "flamp": self.flamp_info(),
         }
 
     # ------------------------------------------------------------------ timers

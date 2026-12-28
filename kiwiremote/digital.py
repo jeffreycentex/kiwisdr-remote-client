@@ -19,8 +19,33 @@ from .rsid import RsidDetector
 
 # Nominal occupied audio widths. All four decoders consume mono 8000 Hz PCM.
 DATA_MODES = {"Auto (RSID)": 0, "MFSK16": 250, "MFSK32": 500, "MFSK64": 1000, "Contestia 4-250": 250}
+API_DATA_MODES = {
+    "AUTO": "Auto (RSID)",
+    "MFSK16": "MFSK16",
+    "MFSK32": "MFSK32",
+    "MFSK64": "MFSK64",
+    "CONTESTIA-4-250": "Contestia 4-250",
+}
+UI_TO_API_DATA_MODE = {ui: api for api, ui in API_DATA_MODES.items()}
 ENGINE_MODES = {"Contestia 4-250": "CONTESTIA4_250"}
 DECODER_RATE = 8000
+
+
+def normalize_api_data_mode(mode):
+    """Map a canonical API digital mode token to (api_mode, ui_mode)."""
+    if not isinstance(mode, str) or not mode.strip():
+        raise ValueError("mode must be one of %s" % ", ".join(API_DATA_MODES))
+    key = mode.strip().upper()
+    if key not in API_DATA_MODES:
+        raise ValueError("unsupported digital mode %r (use %s)" % (mode, ", ".join(API_DATA_MODES)))
+    return key, API_DATA_MODES[key]
+
+
+def api_data_mode(ui_mode):
+    """Map an internal/UI data mode name to its canonical API token."""
+    if ui_mode is None:
+        return None
+    return UI_TO_API_DATA_MODE.get(ui_mode, ui_mode)
 
 
 def decoder_path():

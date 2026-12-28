@@ -23,9 +23,15 @@ MODE_ALIASES = {
     "PKTLSB": "LSB",
     "USBD": "USB",
     "LSBD": "LSB",
+    "USB-D": "USB",
+    "LSB-D": "LSB",
     "AMS": "AM",
     "SAM": "AM",
     "PKTAM": "AM",
+    "AM-D": "AM",
+    "FM": "FMN",
+    "PKTFM": "FMN",
+    "FM-D": "FMN",
 }
 
 # Default passband width (Hz) per mode, used when a client passes 0 or nothing.

@@ -323,10 +323,209 @@ class TestApi(ApiCase):
     def test_info_and_status(self):
         code, r = self.call("GET", "")
         self.assertEqual((code, r["ok"], r["api_version"]), (200, True, 1))
+        self.assertEqual(r["api"], "kiwisdr-remote")
         self.assertIn("POST /api/v1/connect", r["endpoints"])
+        self.assertIn("POST /api/v1/data/start", r["endpoints"])
+        self.assertIn("GET /api/v1/audio/clip", r["endpoints"])
+        self.assertIn("GET /api/v1/audio/stream", r["endpoints"])
+        self.assertTrue(r["capabilities"]["connect"])
+        self.assertTrue(r["capabilities"]["data"])
+        self.assertTrue(r["capabilities"]["flamp"])
+        self.assertTrue(r["capabilities"]["dsp"])
+        self.assertTrue(r["capabilities"]["audio_clip"])
+        self.assertTrue(r["capabilities"]["audio_stream"])
+        self.assertFalse(r["capabilities"]["tx"])
+        self.assertEqual(r["data_modes"], ["AUTO", "MFSK16", "MFSK32", "MFSK64", "CONTESTIA-4-250"])
         code, r = self.call("GET", "/status")
         self.assertEqual(r["state"], "idle")
         self.assertFalse(r["recording"]["active"])
+        self.assertIn("s_meter", r)
+        self.assertEqual(r["audio"], {"output": False, "muted": False})
+        self.assertFalse(r["data"]["active"])
+        self.assertEqual(r["data"]["state"], "stopped")
+        self.assertIn("transfers", r["flamp"])
+
+    def test_data_endpoints(self):
+        from unittest.mock import patch
+
+        class FakeDecoder:
+            def __init__(self, mode, center, on_event, session, *, squelch=True, threshold=20, source=None):
+                self.mode = mode
+                self.center = center
+                self.on_event = on_event
+                self.session = session
+                self.squelch = (squelch, threshold)
+                self.source = source
+                self.closed = False
+                self.on_event("data_state", {
+                    "session": session, "state": "receiving", "active": True,
+                    "mode": mode, "sweetspot_hz": center, "message": "Decoding",
+                })
+            def set_input_rate(self, rate):
+                pass
+            def write(self, samples):
+                pass
+            def set_squelch(self, enabled, threshold):
+                self.squelch = (enabled, threshold)
+            def close(self):
+                self.closed = True
+                self.on_event("data_state", {
+                    "session": self.session, "state": "stopped", "active": False,
+                    "mode": self.mode, "sweetspot_hz": self.center, "message": "Stopped",
+                })
+
+        # Missing / invalid mode
+        self.assertEqual(self.call("POST", "/data/start", {})[0], 400)
+        self.assertEqual(self.call("POST", "/data/start", {"mode": "THOR22"})[0], 400)
+        self.assertEqual(self.call("POST", "/data/squelch", {})[0], 400)
+
+        with patch("kiwiremote.digital.DataDecoderSink", FakeDecoder):
+            log_path = os.path.join(self.tmp, "net_log.txt")
+            code, r = self.call("POST", "/data/start", {
+                "mode": "contestia-4-250", "sweetspot_hz": 1500,
+                "squelch": True, "threshold": 25, "log_path": log_path,
+            })
+            self.assertEqual(code, 200, r)
+            self.assertTrue(r["data"]["active"])
+            self.assertEqual(r["data"]["mode"], "CONTESTIA-4-250")
+            self.assertEqual(r["data"]["sweetspot_hz"], 1500.0)
+            self.assertEqual(r["data"]["threshold"], 25)
+            self.assertEqual(r["data"]["log_path"], log_path)
+
+            # Simulate decoded text and quality
+            sess = self.svc._data_session
+            self.svc._on_data_event("data_text", {"session": sess, "text": "DE NCS CHECK-IN\n"})
+            self.svc._on_data_event("data_quality", {"session": sess, "value": 72.4})
+
+            code, r = self.call("GET", "/data/text?since=0")
+            self.assertEqual(code, 200)
+            self.assertEqual(r["text"], "DE NCS CHECK-IN\n")
+            self.assertFalse(r["truncated"])
+            seq = r["seq"]
+            code, r = self.call("GET", "/data/text?since=%d" % seq)
+            self.assertEqual((code, r["text"]), (200, ""))
+
+            # Squelch live update
+            code, r = self.call("POST", "/data/squelch", {"squelch": False, "threshold": 10})
+            self.assertEqual(code, 200)
+            self.assertEqual((r["data"]["squelch"], r["data"]["threshold"]), (False, 10))
+
+            # Stop data
+            code, r = self.call("POST", "/data/stop", {})
+            self.assertEqual(code, 200)
+            self.assertTrue(r["was_active"])
+            self.assertFalse(r["data"]["active"])
+
+            # Stop again is safe and idempotent
+            code, r = self.call("POST", "/data/stop", {})
+            self.assertEqual((code, r["was_active"]), (200, False))
+
+        with open(log_path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "DE NCS CHECK-IN\n")
+
+    def test_flamp_dsp_and_audio_mute_endpoints(self):
+        import numpy as np
+        from unittest.mock import patch
+
+        # FLAMP configure and clear
+        self.assertEqual(self.call("POST", "/flamp/configure", {})[0], 400)
+        flamp_dir = os.path.join(self.tmp, "flamp_rx")
+        code, r = self.call("POST", "/flamp/configure", {"dir": flamp_dir, "auto_save": True})
+        self.assertEqual(code, 200, r)
+        self.assertEqual(r["flamp"]["directory"], os.path.abspath(flamp_dir))
+        self.assertTrue(r["flamp"]["auto_save"])
+        self.assertEqual(self.call("POST", "/flamp/clear", {"id": "not-hex"})[0], 400)
+        code, r = self.call("POST", "/flamp/clear", {})
+        self.assertEqual(code, 200)
+
+        # DSP settings
+        self.assertEqual(self.call("POST", "/dsp", {})[0], 400)
+        self.assertEqual(self.call("POST", "/dsp", {"manual_notch": True})[0], 400)
+        code, r = self.call("POST", "/dsp", {
+            "nr": True, "auto_notch": True, "nb": True, "nb_gate_us": 200, "nb_threshold": 40,
+            "bandpass_center": 1400, "bandpass_width": 2000,
+        })
+        self.assertEqual(code, 200, r)
+        self.assertTrue(r["dsp"]["nr"])
+        self.assertTrue(r["dsp"]["auto_notch"])
+        self.assertTrue(r["dsp"]["nb"])
+        self.assertEqual((r["dsp"]["nb_gate_us"], r["dsp"]["nb_threshold"]), (200, 40))
+
+        # Audio mute silences sound card without affecting recording or audio tap
+        class Output:
+            def __init__(self, key, gain):
+                self.device_key, self.gain = key, gain
+                self.blocks = []
+            def write(self, samples):
+                self.blocks.append(samples.copy())
+            def close(self):
+                pass
+
+        self.assertEqual(self.call("POST", "/audio", {})[0], 400)
+        with patch("kiwiremote.radio.SoundCardSink", Output):
+            self.svc.set_audio_output("speakers", 1.0)
+            card = self.svc.radio._sinks["card"]
+            code, r = self.call("POST", "/audio", {"mute": True})
+            self.assertEqual(code, 200)
+            self.assertEqual(r["audio"], {"output": True, "muted": True})
+            samples = np.array([1000, -2000, 3000], dtype=np.int16)
+            self.svc.radio._rate = 12000.0
+            self.svc.radio._on_audio(samples, -80.0)
+            np.testing.assert_array_equal(card.blocks[-1], np.zeros(3, dtype=np.int16))
+            code, r = self.call("POST", "/audio", {"mute": False})
+            self.assertEqual(r["audio"]["muted"], False)
+            self.svc.radio._on_audio(samples, -80.0)
+            np.testing.assert_array_equal(card.blocks[-1], samples)
+
+    def test_audio_clip_and_stream(self):
+        import io
+        import numpy as np
+
+        # Feed 1 second of 12 kHz audio into the rolling ring
+        self.svc.radio._rate = 12000.0
+        tone = (np.sin(np.linspace(0, 20 * np.pi, 12000)) * 10000).astype(np.int16)
+        self.svc.radio._on_audio(tone, -75.0)
+
+        # GET /audio/clip?seconds=1&source=recent&rate=16000
+        c = http.client.HTTPConnection("127.0.0.1", self.api.port, timeout=15)
+        c.request("GET", "/api/v1/audio/clip?seconds=1&source=recent&rate=16000")
+        resp = c.getresponse()
+        wav_bytes = resp.read()
+        c.close()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("Content-Type"), "audio/wav")
+        with wave.open(io.BytesIO(wav_bytes)) as w:
+            self.assertEqual((w.getnchannels(), w.getsampwidth(), w.getframerate()), (1, 2, 16000))
+            self.assertGreater(w.getnframes(), 8000)
+
+        # Invalid clip params
+        self.assertEqual(self.call("GET", "/audio/clip?seconds=0.1")[0], 400)
+        self.assertEqual(self.call("GET", "/audio/clip?rate=11025")[0], 400)
+
+        # GET /audio/stream returns streaming WAV header + live PCM
+        c = http.client.HTTPConnection("127.0.0.1", self.api.port, timeout=15)
+        c.request("GET", "/api/v1/audio/stream?rate=8000")
+        resp = c.getresponse()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader("Content-Type"), "audio/wav")
+        header = resp.read(44)
+        self.assertEqual(header[:4], b"RIFF")
+        self.assertEqual(header[8:12], b"WAVE")
+        # Push a live block and read PCM back
+        self.svc.radio._on_audio(tone[:1200], -75.0)
+        chunk = resp.read(128)
+        self.assertEqual(len(chunk), 128)
+        c.close()
+
+        # ctl audio-clip subcommand
+        out_wav = os.path.join(self.tmp, "clip.wav")
+        self.assertEqual(ctl.main(["--port", str(self.api.port), "audio-clip",
+                                   "--seconds", "0.5", "--rate", "16000", "--out", out_wav]), 0)
+        self.assertTrue(os.path.exists(out_wav))
+        self.assertEqual(ctl.main(["--port", str(self.api.port), "audio", "--mute"]), 0)
+        self.assertTrue(self.svc.radio.audio_muted)
+        self.assertEqual(ctl.main(["--port", str(self.api.port), "audio", "--unmute"]), 0)
+        self.assertFalse(self.svc.radio.audio_muted)
 
     def test_full_session(self):
         k = self.kiwi()

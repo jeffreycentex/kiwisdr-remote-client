@@ -8,6 +8,7 @@ class BoundedConnections:
 
     def __init__(self, *args, **kwargs):
         self._slots = threading.BoundedSemaphore(self.max_connections)
+        self.closing = threading.Event()
         super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address):

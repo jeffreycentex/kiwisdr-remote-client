@@ -331,8 +331,18 @@ class FlampWorker:
         self._directory = None
         self._auto_save = False
         self._overflow = False
+        self._snapshot_lock = threading.Lock()
+        self._snapshot = {"directory": None, "auto_save": False, "transfers": []}
         self._thread = threading.Thread(target=self._run, name="flamp-files", daemon=True)
         self._thread.start()
+
+    def state(self):
+        with self._snapshot_lock:
+            return {
+                "directory": self._snapshot["directory"],
+                "auto_save": self._snapshot["auto_save"],
+                "transfers": [dict(t) for t in self._snapshot["transfers"]],
+            }
 
     def submit(self, kind, value=None):
         if self._closed.is_set():
@@ -351,7 +361,14 @@ class FlampWorker:
                 self._emit("flamp_status", "FLAMP backlog is full. Repeated blocks can fill missed frames.")
 
     def _publish(self):
-        self._emit("flamp_transfers", [transfer.info() for transfer in self.receiver.transfers.values()])
+        transfers = [transfer.info() for transfer in self.receiver.transfers.values()]
+        with self._snapshot_lock:
+            self._snapshot = {
+                "directory": self._directory,
+                "auto_save": self._auto_save,
+                "transfers": transfers,
+            }
+        self._emit("flamp_transfers", transfers)
 
     def _save(self, identifier):
         transfer = self.receiver.transfers[identifier]

@@ -23,7 +23,7 @@ or in the [KiwiSDR receiver list](http://rx.kiwisdr.com/).
 - **Listen:** play the same audio through up to two devices at once, with separate gain and clock correction for each.
 - **See the band:** a waterfall at the bottom of **Listen**: click to tune, wheel or −/+ to zoom, drag to pan, and Shift+click to put a signal on the Data decoder's sweetspot.
 - **Record:** native-rate mono WAV, or AAC in M4A/MP4 when PyAV is installed.
-- **Control:** hamlib NET rigctl on `127.0.0.1:4532`, plus an HTTP/JSON API on `127.0.0.1:7373`.
+- **Control:** hamlib NET rigctl on `127.0.0.1:4532`, plus an HTTP/JSON API on `127.0.0.1:7373` for connecting, tuning, recording, controlling the digital decoder and FLAMP, adjusting DSP filters, muting speaker playback, and capturing or streaming WAV audio.
 - **Filter:** use the KiwiSDR noise blanker, auto notch, and noise reduction, plus a local bandpass and manual notch.
 - **Run headless:** connect, tune and record without loading Qt.
 - **Decode digital text:** MFSK16, MFSK32, MFSK64, and Contestia 4-250 directly from the receiver audio on the Data tab.
@@ -262,13 +262,20 @@ python run_kiwiremote.py --headless --record-dir ./recordings
 python run_kiwiremote.py ctl connect kiwi.example.net:8073 --wait 10
 python run_kiwiremote.py ctl tune --khz 7074 --mode USB
 python run_kiwiremote.py ctl record-start --name "{date}_net" --max-seconds 3600
+python run_kiwiremote.py ctl data-start --mode CONTESTIA-4-250 --sweetspot 1500 --log-name "{date}_net"
+python run_kiwiremote.py ctl data-text --since 0
+python run_kiwiremote.py ctl flamp-configure --dir ./flamp --auto-save
+python run_kiwiremote.py ctl audio --mute
+python run_kiwiremote.py ctl audio-clip --seconds 15 --rate 16000 --out recent.wav
+python run_kiwiremote.py ctl data-stop
 python run_kiwiremote.py ctl record-stop
 python run_kiwiremote.py ctl disconnect
 ```
 
-The GUI enables the API on the Automation tab. All interfaces share tuning and
-recording state. See [the API reference](docs/API.md) for endpoints, authentication,
-error codes, filename templates and resource limits.
+The GUI enables the API on the Automation tab. All interfaces share tuning,
+recording, digital decoder, FLAMP, DSP, and mute state. See [the API reference](docs/API.md)
+for endpoints, capabilities, canonical digital mode names, audio clips/streams,
+authentication, error codes, filename templates and resource limits.
 
 ## Connections, recordings and security
 

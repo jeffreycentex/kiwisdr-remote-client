@@ -22,14 +22,19 @@ import ipaddress
 import json
 import logging
 import math
+import queue
 import socket
 import socketserver
+import struct
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
 from .service import ApiError
 from .network import BoundedConnections
+
+API_DATA_MODES = ("AUTO", "MFSK16", "MFSK32", "MFSK64", "CONTESTIA-4-250")
 
 log = logging.getLogger(__name__)
 
@@ -72,6 +77,49 @@ def _str(body, key):
     if not isinstance(v, str):
         raise ApiError("bad_request", "%s must be a string" % key)
     return v
+
+
+def _bool(body, key):
+    v = body.get(key)
+    if v is None:
+        return None
+    if not isinstance(v, bool):
+        raise ApiError("bad_request", "%s must be a boolean" % key)
+    return v
+
+
+def _qbool(query, key, default=False):
+    if key not in query:
+        return default
+    raw = query[key][0].strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ApiError("bad_request", "%s must be true or false" % key)
+
+
+def _qrate(query, default=48000):
+    if "rate" not in query:
+        return default
+    try:
+        rate = int(query["rate"][0])
+    except ValueError as e:
+        raise ApiError("bad_request", "rate must be one of 8000, 16000, 24000, 48000") from e
+    if rate not in (8000, 16000, 24000, 48000):
+        raise ApiError("bad_request", "rate must be one of 8000, 16000, 24000, 48000")
+    return rate
+
+
+def _streaming_wav_header(rate):
+    # Standard 44-byte PCM WAV header with unknown (0xFFFFFFFF) length for live streaming.
+    byte_rate = rate * 2
+    return struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF", 0xFFFFFFFF, b"WAVE",
+        b"fmt ", 16, 1, 1, rate, byte_rate, 2, 16,
+        b"data", 0xFFFFFFFF,
+    )
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -148,15 +196,25 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method):
         try:
+            if self.server.closing.is_set():
+                raise ApiError("unavailable", "API is disabled", 503)
             self._check_access()
-            path = self.path.split("?", 1)[0].rstrip("/") or "/"
+            parts = urlsplit(self.path)
+            path = parts.path.rstrip("/") or "/"
+            query = parse_qs(parts.query, keep_blank_values=False)
             routes = self.server.api.routes
             handler = routes.get((method, path))
             if handler is None:
                 if any(p == path for _, p in routes):
                     raise ApiError("method_not_allowed", "%s not allowed on %s" % (method, path), 405)
                 raise ApiError("not_found", "no such endpoint: %s" % path, 404)
-            body = self._body() if method == "POST" else {}
+            body = self._body() if method == "POST" else query
+            if path == PREFIX + "/audio/clip":
+                self._serve_audio_clip(query)
+                return
+            if path == PREFIX + "/audio/stream":
+                self._serve_audio_stream(query)
+                return
             status, payload = handler(body)
             payload = dict(payload)
             payload.setdefault("ok", status < 400)
@@ -168,6 +226,72 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as e:                     # never kill the server thread
             log.exception("api handler failed")
             self._error(500, "internal_error", "request could not be completed")
+
+    def _serve_audio_clip(self, query):
+        seconds = 10.0
+        if "seconds" in query:
+            try:
+                seconds = float(query["seconds"][0])
+            except ValueError as e:
+                raise ApiError("bad_request", "seconds must be a number between 0.5 and 60") from e
+        source = query["source"][0].strip().lower() if "source" in query else "recent"
+        raw = _qbool(query, "raw", False)
+        rate = _qrate(query, 48000)
+        wav_data = self.server.api.service.capture_audio_clip(
+            seconds=seconds, source=source, raw=raw, rate=rate)
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/wav")
+        self.send_header("Content-Length", str(len(wav_data)))
+        self.send_header("Content-Disposition", 'inline; filename="kiwi_clip.wav"')
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(wav_data)
+
+    def _serve_audio_stream(self, query):
+        raw = _qbool(query, "raw", False)
+        rate = _qrate(query, 48000)
+        radio = self.server.api.service.radio
+        try:
+            q = radio.subscribe_audio(raw=raw)
+        except RuntimeError as e:
+            raise ApiError("conflict", str(e), 409) from e
+        resampler = None
+        cur_rate = None
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.close_connection = True
+            self.end_headers()
+            self.wfile.write(_streaming_wav_header(rate))
+            self.wfile.flush()
+            while not self.server.closing.is_set():
+                try:
+                    item = q.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                in_rate, chunk = item
+                if not chunk:
+                    continue
+                if abs(float(in_rate) - float(rate)) >= 1e-3:
+                    if resampler is None or cur_rate != in_rate:
+                        from .resample import StreamResampler
+                        resampler = StreamResampler(in_rate, rate)
+                        cur_rate = in_rate
+                    import numpy as np
+                    samples = np.frombuffer(chunk, dtype="<i2").astype(np.float32) / 32768.0
+                    out = resampler.process(samples)
+                    chunk = np.clip(np.rint(out * 32767.0), -32768, 32767).astype("<i2").tobytes()
+                if chunk:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            radio.unsubscribe_audio(q)
 
     def do_GET(self):
         self._dispatch("GET")
@@ -216,6 +340,16 @@ class ApiServer:
             ("POST", PREFIX + "/tune"): self._r_tune,
             ("POST", PREFIX + "/record/start"): self._r_record_start,
             ("POST", PREFIX + "/record/stop"): self._r_record_stop,
+            ("POST", PREFIX + "/data/start"): self._r_data_start,
+            ("POST", PREFIX + "/data/stop"): self._r_data_stop,
+            ("POST", PREFIX + "/data/squelch"): self._r_data_squelch,
+            ("GET", PREFIX + "/data/text"): self._r_data_text,
+            ("POST", PREFIX + "/flamp/configure"): self._r_flamp_configure,
+            ("POST", PREFIX + "/flamp/clear"): self._r_flamp_clear,
+            ("POST", PREFIX + "/dsp"): self._r_dsp,
+            ("POST", PREFIX + "/audio"): self._r_audio,
+            ("GET", PREFIX + "/audio/clip"): self._r_audio,
+            ("GET", PREFIX + "/audio/stream"): self._r_audio,
         }
 
     # ------------------------------------------------------------------ lifecycle
@@ -231,6 +365,8 @@ class ApiServer:
 
     def stop(self):
         if self._httpd is not None:
+            self._httpd.closing.set()
+            self.service.radio.close_audio_streams()
             self._httpd.shutdown()
             self._httpd.server_close()
             self._httpd = None
@@ -246,8 +382,18 @@ class ApiServer:
 
     # ------------------------------------------------------------------ routes
     def _r_info(self, body):
-        return 200, {"api": "kiwisdr-remote", "api_version": API_VERSION, "app_version": __version__,
-                     "endpoints": sorted("%s %s" % k for k in self.routes)}
+        return 200, {
+            "api": "kiwisdr-remote",
+            "api_version": API_VERSION,
+            "app_version": __version__,
+            "endpoints": sorted("%s %s" % k for k in self.routes),
+            "capabilities": {
+                "connect": True, "tune": True, "record": True,
+                "data": True, "flamp": True, "dsp": True, "audio": True,
+                "audio_clip": True, "audio_stream": True, "tx": False,
+            },
+            "data_modes": list(API_DATA_MODES),
+        }
 
     def _r_status(self, body):
         return 200, self.service.status()
@@ -303,3 +449,71 @@ class ApiServer:
     def _r_record_stop(self, body):
         info = self.service.stop_recording(reason="api")
         return 200, {"recording": info or {"active": False}, "was_recording": info is not None}
+
+    def _r_data_start(self, body):
+        mode = _str(body, "mode")
+        if mode is None:
+            raise ApiError("bad_request", "mode is required (use %s)" % ", ".join(API_DATA_MODES))
+        sweetspot = _num(body, "sweetspot_hz")
+        if sweetspot is None:
+            sweetspot = 1500.0
+        squelch = _bool(body, "squelch")
+        if squelch is None:
+            squelch = True
+        threshold = _num(body, "threshold", int)
+        if threshold is None:
+            threshold = 20
+        info = self.service.api_start_data(
+            mode, sweetspot, squelch=squelch, threshold=threshold,
+            log_path=_str(body, "log_path"), log_dir=_str(body, "log_dir"),
+            log_name=_str(body, "log_name"),
+        )
+        return 200, {"data": info}
+
+    def _r_data_stop(self, body):
+        was_active, info = self.service.api_stop_data()
+        return 200, {"data": info, "was_active": was_active}
+
+    def _r_data_squelch(self, body):
+        squelch = _bool(body, "squelch")
+        threshold = _num(body, "threshold", int)
+        if squelch is None and threshold is None:
+            raise ApiError("bad_request", "give squelch and/or threshold")
+        return 200, {"data": self.service.api_set_data_squelch(squelch=squelch, threshold=threshold)}
+
+    def _r_data_text(self, query):
+        since = 0
+        if "since" in query:
+            raw = query["since"][0]
+            try:
+                since = int(raw)
+            except ValueError as e:
+                raise ApiError("bad_request", "since must be a non-negative integer") from e
+        return 200, self.service.data_text_since(since)
+
+    def _r_flamp_configure(self, body):
+        directory = _str(body, "dir")
+        auto_save = _bool(body, "auto_save")
+        if directory is None and auto_save is None:
+            raise ApiError("bad_request", "give dir and/or auto_save")
+        return 200, {"flamp": self.service.api_configure_flamp(directory=directory, auto_save=auto_save)}
+
+    def _r_flamp_clear(self, body):
+        return 200, {"flamp": self.service.api_clear_flamp(identifier=_str(body, "id"))}
+
+    def _r_dsp(self, body):
+        settings = {}
+        for k in ("bandpass_enabled", "notch_enabled", "nr", "auto_notch", "nb", "manual_notch"):
+            v = _bool(body, k)
+            if v is not None:
+                settings[k] = v
+        for k in ("bandpass_center", "bandpass_width", "notch_center", "notch_width",
+                  "nb_gate_us", "nb_threshold"):
+            v = _num(body, k)
+            if v is not None:
+                settings[k] = v
+        return 200, {"dsp": self.service.api_set_dsp(settings)}
+
+    def _r_audio(self, body):
+        mute = _bool(body, "mute")
+        return 200, {"audio": self.service.api_set_audio(mute=mute)}

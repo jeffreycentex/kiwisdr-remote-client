@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.1 — 2026-12-28
+
+- Expanded the `/api/v1` HTTP API (compatible with Icom Remote Next v2.1 while preserving KiwiSDR `/connect`, `/disconnect`, and session-policy endpoints):
+  - Added `capabilities` and `data_modes` to `GET /api/v1`, and `s_meter`, `audio`, `data`, and `flamp` to `GET /api/v1/status`.
+  - Added digital decoder control endpoints: `POST /api/v1/data/start` (with canonical mode tokens and optional exclusive `.txt` transcript logging), `POST /api/v1/data/stop`, `POST /api/v1/data/squelch`, and `GET /api/v1/data/text?since=<seq>`.
+  - Added FLAMP control endpoints: `POST /api/v1/flamp/configure` and `POST /api/v1/flamp/clear`.
+  - Added `POST /api/v1/dsp` for local Audio Bandpass/Notch and KiwiSDR Noise Reduction, Auto Notch, and Noise Blanker settings.
+  - Added `POST /api/v1/audio` (`mute`) to silence local playback without interrupting recordings, decoding, or HTTP audio taps.
+  - Added `GET /api/v1/audio/clip` (bounded recent/live mono 16-bit WAV capture) and `GET /api/v1/audio/stream` (live streaming WAV audio, up to 4 concurrent clients).
+- Added corresponding `ctl` CLI subcommands and `ApiClient` methods, synced API updates to the GUI, and accepted cross-client mode aliases (`USB-D`, `LSB-D`, `AM-D`, `FM-D`, `PKTFM`, `FM`).
+
 ## 2.0.3 — 2026-12-27
 
 - Fixed Contestia 4-250 dropping linebreaks in the Data tab. Contestia's 6-bit alphabet emits CR (`\r`) rather than LF (`\n`), which the embedded fldigi-core text filter discarded; the native decoder wrapper now translates bare CR to LF for display while collapsing CRLF pairs and leaving raw octets untouched.

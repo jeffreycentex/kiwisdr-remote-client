@@ -1555,6 +1555,47 @@ class MainWindow(QMainWindow):
             self._show_flamp_transfers(payload)
         elif kind == "flamp_status":
             self.flamp_status.setText(payload)
+        elif kind == "flamp_config":
+            for w in (self.flamp_directory, self.flamp_auto_save):
+                w.blockSignals(True)
+            if payload.get("directory") is not None:
+                self.flamp_directory.setText(payload["directory"])
+            if payload.get("auto_save") is not None:
+                self.flamp_auto_save.setChecked(bool(payload["auto_save"]))
+            for w in (self.flamp_directory, self.flamp_auto_save):
+                w.blockSignals(False)
+        elif kind == "data_squelch":
+            for w in (self.data_squelch, self.data_threshold):
+                w.blockSignals(True)
+            self.data_squelch.setChecked(bool(payload["squelch"]))
+            self.data_threshold.setValue(int(payload["threshold"]))
+            for w in (self.data_squelch, self.data_threshold):
+                w.blockSignals(False)
+            self.data_threshold.setEnabled(self.data_squelch.isChecked())
+            self.data_gate.setText("Open" if not self.data_squelch.isChecked()
+                                   or self.data_quality.value() >= self.data_threshold.value() else "Closed")
+        elif kind == "dsp":
+            widgets = (
+                self.nb_enabled, self.nb_gate, self.nb_threshold,
+                self.bandpass_enabled, self.bandpass_center, self.bandpass_width,
+                self.notch_enabled, self.notch_frequency, self.notch_width,
+                self.noise_reduction, self.auto_notch,
+            )
+            for w in widgets:
+                w.blockSignals(True)
+            self.nb_enabled.setChecked(bool(payload["nb"]))
+            self.nb_gate.setValue(int(payload["nb_gate_us"]))
+            self.nb_threshold.setValue(int(payload["nb_threshold"]))
+            self.bandpass_enabled.setChecked(bool(payload["bandpass_enabled"]))
+            self.bandpass_center.setValue(int(round(payload["bandpass_center"])))
+            self.bandpass_width.setValue(int(round(payload["bandpass_width"])))
+            self.notch_enabled.setChecked(bool(payload["notch_enabled"]))
+            self.notch_frequency.setValue(int(round(payload["notch_center"])))
+            self.notch_width.setValue(int(round(payload["notch_width"])))
+            self.noise_reduction.setChecked(bool(payload["nr"]))
+            self.auto_notch.setChecked(bool(payload["auto_notch"]))
+            for w in widgets:
+                w.blockSignals(False)
         elif kind in ("data_state", "data_text", "data_quality"):
             session = payload["session"]
             if session < self._data_session:
@@ -1568,9 +1609,16 @@ class MainWindow(QMainWindow):
                                       or self.data_quality.value() >= self.data_threshold.value() else "Closed")
             else:
                 self._data_active = payload["active"]
-                if (self.data_mode.currentText() == "Auto (RSID)"
-                        and payload.get("state") == "receiving" and "sweetspot_hz" in payload):
-                    self.data_sweetspot.setValue(payload["sweetspot_hz"])
+                if self._data_active:
+                    mode_name = payload.get("mode")
+                    if mode_name in DATA_MODES and self.data_mode.currentText() != mode_name:
+                        self.data_mode.blockSignals(True)
+                        self.data_mode.setCurrentText(mode_name)
+                        self.data_mode.blockSignals(False)
+                    if "sweetspot_hz" in payload:
+                        self.data_sweetspot.blockSignals(True)
+                        self.data_sweetspot.setValue(payload["sweetspot_hz"])
+                        self.data_sweetspot.blockSignals(False)
                 self.data_start.setText("Stop decoding" if self._data_active else "Start decoding")
                 self.data_mode.setEnabled(not self._data_active)
                 self._data_mode_changed()
