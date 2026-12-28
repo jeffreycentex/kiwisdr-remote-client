@@ -170,6 +170,31 @@ class TestNativeDigital(unittest.TestCase):
                 events = [json.loads(line) for line in result.stdout.splitlines()[1:]]
                 self.assertIn("CQ KIWI TEST 123", "".join(event.get("text", "") for event in events))
 
+    def test_contestia_linefeeds_and_crlf_collapsing(self):
+        # Contestia's 6-bit alphabet encodes CR (13) for linebreaks; UI text
+        # must translate bare CR to LF while preserving raw octets for FLAMP.
+        samples = self.signal(4, 1750, message=b"LINE ONE\rLINE TWO\r\rLINE THREE\r" * 2)
+        result = subprocess.run([str(decoder_path()), "CONTESTIA4_250", "1750"],
+                                input=framed_audio(samples), capture_output=True,
+                                check=True, timeout=30)
+        events = [json.loads(line) for line in result.stdout.splitlines()[1:]]
+        text = "".join(event.get("text", "") for event in events)
+        raw = b"".join(bytes.fromhex(event["hex"]) for event in events if event["kind"] == "raw")
+        self.assertIn("LINE ONE\nLINE TWO\n\nLINE THREE\n", text)
+        self.assertIn(b"LINE ONE\rLINE TWO\r\rLINE THREE\r", raw)
+
+        # Modes sending CRLF must not be double-spaced in UI text, while raw
+        # octets remain untouched.
+        samples = self.signal(40, 1500, message=b"ALPHA\r\nBETA\r\n\r\nGAMMA\r\n" * 2)
+        result = subprocess.run([str(decoder_path()), "MFSK32", "1500"],
+                                input=framed_audio(samples), capture_output=True,
+                                check=True, timeout=30)
+        events = [json.loads(line) for line in result.stdout.splitlines()[1:]]
+        text = "".join(event.get("text", "") for event in events)
+        raw = b"".join(bytes.fromhex(event["hex"]) for event in events if event["kind"] == "raw")
+        self.assertIn("ALPHA\nBETA\n\nGAMMA\n", text)
+        self.assertIn(b"ALPHA\r\nBETA\r\n\r\nGAMMA\r\n", raw)
+
     def test_modem_squelch_suppresses_text(self):
         samples = self.signal(40, 1500)
         closed = subprocess.run([str(decoder_path()), "MFSK32", "1500"],

@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.3 — 2026-12-27
+
+- Fixed Contestia 4-250 dropping linebreaks in the Data tab. Contestia's 6-bit alphabet emits CR (`\r`) rather than LF (`\n`), which the embedded fldigi-core text filter discarded; the native decoder wrapper now translates bare CR to LF for display while collapsing CRLF pairs and leaving raw octets untouched.
+
 ## 2.0.2 — 2026-12-20
 
 - Moved Theme selection and Exit into the menu bar (`File → Exit`, `Theme → …`) to give the Listen waterfall more vertical space.
